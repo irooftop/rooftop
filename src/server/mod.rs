@@ -128,6 +128,7 @@ pub fn guest_router(state: Arc<AppState>, trust_proxy: bool) -> Router {
 pub fn router(state: Arc<AppState>, opts: ServerOptions) -> Router {
     let password = opts.password.filter(|p| !p.is_empty()).map(Arc::new);
     let trust_proxy = opts.trust_proxy;
+    let has_password = password.is_some();
     let app = Router::new()
         .route("/", get(assets::index))
         .route("/api/state", get(settings::api_state))
@@ -164,6 +165,13 @@ pub fn router(state: Arc<AppState>, opts: ServerOptions) -> Router {
         .layer(middleware::from_fn(move |req: Request, next: Next| {
             let password = password.clone();
             async move { auth(password, req, next).await }
+        }))
+        // Before auth: a refused cross-site request doesn't get the Basic-auth prompt.
+        .layer(middleware::from_fn(move |req: Request, next: Next| async move {
+            match owner_request_refusal(&req, has_password) {
+                Some(msg) => ApiError(StatusCode::FORBIDDEN, msg.into()).into_response(),
+                None => next.run(req).await,
+            }
         }))
         // Public: static assets and share links (they have their own PIN check).
         .merge(public_routes());
@@ -209,6 +217,45 @@ async fn auth(password: Option<Arc<String>>, req: Request, next: Next) -> Respon
         r.headers_mut().insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Basic realm=\"iRoof.top\""));
         r
     }
+}
+
+/// Why an owner request is refused, if it is: protection against other web sites.
+///
+/// * DNS rebinding: without a password, a page from any site can point its own host name
+///   at 127.0.0.1 and read or change everything (settings include MCP `command`s, which
+///   are run). Such a request carries the attacker's host name, so without a password
+///   only `localhost` and IP addresses are accepted in `Host`.
+/// * CSRF: a cross-site form can POST (multipart, text/plain) without a CORS preflight,
+///   and the browser adds cached Basic-auth credentials. Requests that change something
+///   must come from this origin when the browser names one.
+pub(crate) fn owner_request_refusal(req: &Request, has_password: bool) -> Option<&'static str> {
+    let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).map(str::trim);
+    if !has_password && let Some(host) = host.filter(|h| !host_is_local_or_ip(h)) {
+        tracing::warn!(host, "refused an owner request for an unknown host name (set ROOFTOP_PASSWORD to allow host names)");
+        return Some(
+            "This host name is not allowed without a password: open iRoof.top at localhost or an IP address, or set ROOFTOP_PASSWORD",
+        );
+    }
+    use axum::http::Method;
+    let safe = [Method::GET, Method::HEAD, Method::OPTIONS].contains(req.method());
+    if !safe && let Some(origin) = req.headers().get(header::ORIGIN) {
+        let origin_host = origin.to_str().ok().and_then(|o| o.split_once("://")).map(|(_, rest)| rest.trim_end_matches('/'));
+        let same = matches!((origin_host, host), (Some(o), Some(h)) if o.eq_ignore_ascii_case(h));
+        if !same {
+            return Some("cross-origin request refused");
+        }
+    }
+    None
+}
+
+/// `localhost`, `*.localhost` or an IP address (with an optional port): names a DNS
+/// rebinding attack can't use.
+fn host_is_local_or_ip(host: &str) -> bool {
+    if let Some(rest) = host.strip_prefix('[') {
+        return rest.split_once(']').is_some_and(|(ip, _)| ip.parse::<std::net::Ipv6Addr>().is_ok());
+    }
+    let name = host.rsplit_once(':').map_or(host, |(h, _)| h).trim_end_matches('.').to_ascii_lowercase();
+    name == "localhost" || name.ends_with(".localhost") || name.parse::<std::net::Ipv4Addr>().is_ok()
 }
 
 /// Client address used for PIN throttling.

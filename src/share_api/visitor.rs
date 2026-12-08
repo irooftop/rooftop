@@ -96,13 +96,26 @@ pub(super) async fn guest_start(
     if let Some(hash) = share.pin_hash.clone() {
         let ip_key = format!("pin:{}:{ip}", share.id);
         let link_key = format!("pin:{}", share.id);
+        // Held until the attempt is counted, even if the client goes away meanwhile.
+        struct Attempt<'a>(&'a AppState, Vec<&'a str>);
+        impl Drop for Attempt<'_> {
+            fn drop(&mut self) {
+                let mut l = self.0.limiter.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                self.1.iter().for_each(|k| l.end_attempt(k));
+            }
+        }
+        let mut attempt = Attempt(&st, Vec::with_capacity(2));
         {
-            let l = st.limiter.lock().expect("limiter");
-            l.check_locked(&ip_key).map_err(too_many)?;
-            l.check_locked(&link_key).map_err(too_many)?;
+            let mut l = st.limiter.lock().expect("limiter");
+            for (key, limit) in [(ip_key.as_str(), IP_FAILS), (link_key.as_str(), LINK_FAILS)] {
+                l.begin_attempt(key, limit).map_err(too_many)?;
+                attempt.1.push(key);
+            }
         }
         let pin = req.pin.clone().unwrap_or_default().trim().to_string();
         let ok = !pin.is_empty() && tokio::task::spawn_blocking(move || share::verify_pin(&hash, &pin)).await.unwrap_or(false);
+        // Declared after `attempt`, so released before it ends the attempt: the failure
+        // is counted before the attempt stops counting.
         let mut l = st.limiter.lock().expect("limiter");
         if !ok {
             let lock = [l.fail(&ip_key, IP_FAILS), l.fail(&link_key, LINK_FAILS)].into_iter().flatten().max();

@@ -38,7 +38,7 @@ struct ServeArgs {
     #[arg(long, env = "ROOFTOP_MAX_UPLOAD_MB", default_value_t = 0)]
     max_upload_mb: usize,
     /// Trust `X-Forwarded-For` / `X-Real-IP` for the client IP (PIN throttling). Only behind a reverse proxy.
-    #[arg(long, env = "ROOFTOP_TRUST_PROXY", default_value_t = false, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
+    #[arg(long, env = "ROOFTOP_TRUST_PROXY", default_value_t = false, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true", value_parser = clap::builder::BoolishValueParser::new())]
     trust_proxy: bool,
     /// Telegram bot token: share links can relay visitor messages to a Telegram
     /// group, where you answer yourself or let the AI answer.
@@ -53,7 +53,7 @@ struct ServeArgs {
     telegram_api: String,
     /// Offline mode: only local models (Ollama, LM Studio, …) and this network. Refuses
     /// remote LLM and MCP endpoints, turns off internet sharing (<name>.iroof.top) and the Telegram bot.
-    #[arg(long, env = "ROOFTOP_OFFLINE", action = clap::ArgAction::SetTrue)]
+    #[arg(long, env = "ROOFTOP_OFFLINE", action = clap::ArgAction::SetTrue, value_parser = clap::builder::BoolishValueParser::new())]
     offline: bool,
     /// Run a relay hub for this domain (e.g. iroof.top): iRoof.top apps publish their
     /// share links at https://<name>.<domain>. Needs a wildcard DNS record and certificate.

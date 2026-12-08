@@ -285,6 +285,9 @@ pub fn new_session(chat_id: &str, name: Option<String>, ip: &str) -> GuestSessio
 pub struct Limiter {
     fails: HashMap<String, Fails>,
     windows: HashMap<String, (Instant, u32)>,
+    /// Attempts being verified right now. They count against the limit, or parallel
+    /// requests would all pass [`Limiter::check_locked`] before the first one fails.
+    pending: HashMap<String, u32>,
 }
 
 struct Fails {
@@ -346,6 +349,29 @@ impl Limiter {
         self.fails.remove(key);
     }
 
+    /// Starts an attempt that may end in [`Limiter::fail`]: `Err(retry_after)` while `key`
+    /// is locked out, or when the attempts in progress could already reach `max`.
+    /// Every `Ok` must be matched by [`Limiter::end_attempt`].
+    pub fn begin_attempt(&mut self, key: &str, (max, _, _): (u32, Duration, Duration)) -> Result<(), Duration> {
+        self.check_locked(key)?;
+        let now = Instant::now();
+        let failed = self.fails.get(key).filter(|f| now.duration_since(f.since) <= FAIL_WINDOW).map_or(0, |f| f.count);
+        if failed + self.pending.get(key).copied().unwrap_or(0) >= max {
+            return Err(Duration::from_secs(1));
+        }
+        *self.pending.entry(key.to_string()).or_insert(0) += 1;
+        Ok(())
+    }
+
+    pub fn end_attempt(&mut self, key: &str) {
+        if let Some(n) = self.pending.get_mut(key) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                self.pending.remove(key);
+            }
+        }
+    }
+
     /// Fixed window rate limit: at most `max` hits per `window`.
     pub fn hit(&mut self, key: &str, max: u32, window: Duration) -> Result<(), Duration> {
         let now = Instant::now();
@@ -400,6 +426,30 @@ mod tests {
         assert_eq!(l.fail("k", cfg), Some(Duration::from_secs(120)));
         l.success("k");
         assert!(l.check_locked("k").is_ok());
+    }
+
+    #[test]
+    fn parallel_attempts_count_against_the_limit() {
+        let mut l = Limiter::default();
+        let cfg = (3, Duration::from_secs(60), Duration::from_secs(3600));
+        l.fail("k", cfg);
+        // One failure and two attempts in flight: a fourth guess must wait.
+        assert!(l.begin_attempt("k", cfg).is_ok());
+        assert!(l.begin_attempt("k", cfg).is_ok());
+        assert!(l.begin_attempt("k", cfg).is_err());
+        assert!(l.begin_attempt("other", cfg).is_ok());
+        // The attempts fail: the lockout lands after them, with no extra guess let in.
+        assert!(l.fail("k", cfg).is_none());
+        l.end_attempt("k");
+        assert!(l.begin_attempt("k", cfg).is_err());
+        assert!(l.fail("k", cfg).is_some());
+        l.end_attempt("k");
+        assert!(l.begin_attempt("k", cfg).is_err());
+        l.success("k");
+        assert!(l.begin_attempt("k", cfg).is_ok());
+        l.end_attempt("k");
+        l.end_attempt("other");
+        assert!(l.pending.is_empty());
     }
 
     #[test]
