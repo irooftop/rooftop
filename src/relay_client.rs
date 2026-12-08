@@ -259,13 +259,8 @@ async fn answer(
             return;
         }
     };
-    let resp = match guest.oneshot(req).await {
-        Ok(r) => r,
-        Err(e) => {
-            send(tx, &Frame::Fail { id, message: e.to_string() }, &[]).await;
-            return;
-        }
-    };
+    // A router doesn't fail (its error type is `Infallible`): errors are responses.
+    let Ok(resp) = guest.oneshot(req).await;
     let head = Frame::Head { id, status: resp.status().as_u16(), headers: relay_proto::header_pairs(resp.headers()) };
     if !send(tx, &head, &[]).await {
         return;
