@@ -50,7 +50,8 @@ async fn setup() -> Env {
     let rec = Arc::new(ExportRecord { id: "exp1".into(), imported_at: "now".into(), fingerprint: "fp".into(), export });
     state.paths.save_export(&rec).unwrap();
     state.db.write().await.exports.insert(rec.id.clone(), rec.clone());
-    let chat = server::make_chat(&rec, "Ann", Some("Bob"), None, "secret owner notes").map_err(|_| ()).unwrap();
+    let mut chat = rooftop::chat::Chat::with_persona(&rec.id, &rec.export, "Ann", Some("Bob")).unwrap();
+    chat.notes = "secret owner notes".into();
     let chat_id = chat.id.clone();
     state.paths.save_chat(&chat).unwrap();
     state.db.write().await.chats.insert(chat.id.clone(), chat);

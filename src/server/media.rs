@@ -6,18 +6,16 @@ use crate::state::AppState;
 use anyhow::anyhow;
 use axum::body::Body;
 use axum::extract::{Path, Request, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::Response;
 use tower::ServiceExt;
 
 pub(super) async fn media(State(st): S, Path((export_id, path)): Path<(String, String)>, headers: HeaderMap) -> Result<Response, ApiError> {
-    if !st.db.read().await.exports.contains_key(&export_id) {
-        return Err(ApiError(StatusCode::NOT_FOUND, "not found".into()));
-    }
+    st.db.read().await.export(&export_id)?;
     serve_media(&st, &export_id, &path, headers).await
 }
 
-pub(crate) async fn serve_media(st: &AppState, export_id: &str, path: &str, headers: HeaderMap) -> Result<Response, ApiError> {
+pub(super) async fn serve_media(st: &AppState, export_id: &str, path: &str, headers: HeaderMap) -> Result<Response, ApiError> {
     let rel = safe_rel(path).ok_or_else(|| bad("invalid path"))?;
     let full = st.paths.export_files(export_id).join(rel);
     let mut req = Request::new(Body::empty());

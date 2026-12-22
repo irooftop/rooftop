@@ -1,11 +1,20 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use rooftop::llm::LlmConfig;
-use rooftop::prompt::{self, PromptOptions};
+use rooftop::chat::Chat;
+use rooftop::config::{Config, DEFAULT_TELEGRAM_API};
+use rooftop::import::{Placement, import_dir, jobs};
+use rooftop::persona::prompt::{self, PromptOptions};
+use rooftop::persona::tools;
+use rooftop::relay::hub::{Hub, HubConfig};
+use rooftop::relay::shared_bot::SharedBotConfig;
 use rooftop::server::{self, ServerOptions};
+use rooftop::sharing;
 use rooftop::state::AppState;
 use rooftop::store::Paths;
-use std::path::PathBuf;
+use rooftop::telegram::{self, BotConfig, BotSource};
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[derive(Parser)]
 #[command(
@@ -49,7 +58,7 @@ struct ServeArgs {
     #[arg(long, env = "TELEGRAM_CHAT_ID", value_delimiter = ',', allow_negative_numbers = true)]
     telegram_chat: Vec<i64>,
     /// Telegram Bot API base URL (e.g. a self-hosted Bot API server).
-    #[arg(long, env = "TELEGRAM_API_URL", default_value = "https://api.telegram.org")]
+    #[arg(long, env = "TELEGRAM_API_URL", default_value = DEFAULT_TELEGRAM_API)]
     telegram_api: String,
     /// Offline mode: only local models (Ollama, LM Studio, …) and this network. Refuses
     /// remote LLM and MCP endpoints, turns off internet sharing (<name>.iroof.top) and the Telegram bot.
@@ -89,37 +98,27 @@ enum Command {
     },
 }
 
-fn default_persona(e: &rooftop::model::ChatExport) -> Option<String> {
-    e.participants
-        .iter()
-        .find(|p| p.name == e.title)
-        .or_else(|| e.participants.iter().find(|p| Some(p.name.as_str()) != e.exporter()))
-        .map(|p| p.name.clone())
-}
-
 #[tokio::main]
 async fn main() -> Result<()> {
     let _ = dotenvy::dotenv();
-    rooftop::llm::ensure_crypto_provider();
+    rooftop::util::ensure_crypto_provider();
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,rooftop=info".into()))
         .init();
     let cli = Cli::parse();
     match cli.command {
         Some(Command::Parse { dir }) => {
-            let e = rooftop::import::import_dir(&dir, None)?;
+            let e = import_dir(&dir, None)?;
             println!("{}", serde_json::to_string_pretty(&e)?);
             Ok(())
         }
         Some(Command::Convert { dir, persona, user, budget }) => {
-            let e = rooftop::import::import_dir(&dir, None)?;
-            let persona = persona.or_else(|| default_persona(&e)).context("cannot determine persona, pass --persona")?;
-            let rec = rooftop::store::ExportRecord { id: "cli".into(), imported_at: String::new(), fingerprint: String::new(), export: e };
-            let chat =
-                server::make_chat(&rec, &persona, user.as_deref(), None, "").map_err(|_| anyhow::anyhow!("invalid --persona/--user"))?;
-            let p = prompt::build(&rec.export, &chat, &PromptOptions { budget_chars: budget, ..Default::default() });
-            let out =
-                serde_json::json!({"model": LlmConfig::from_env().model, "messages": p.messages, "tools": rooftop::tools::definitions()});
+            let e = import_dir(&dir, None)?;
+            let persona = persona.as_deref().or_else(|| e.default_persona()).context("cannot determine persona, pass --persona")?;
+            let chat = Chat::with_persona("cli", &e, persona, user.as_deref())?;
+            let p = prompt::build(&e, &chat, &PromptOptions { budget_chars: budget, ..Default::default() });
+            let model = Config::from_env().llm.model;
+            let out = serde_json::json!({"model": model, "messages": p.messages, "tools": tools::definitions()});
             println!("{}", serde_json::to_string_pretty(&out)?);
             Ok(())
         }
@@ -128,67 +127,39 @@ async fn main() -> Result<()> {
     }
 }
 
+/// An option's value, unless it is blank (an env var set to nothing).
+fn given(value: &Option<String>) -> Option<&str> {
+    value.as_deref().map(str::trim).filter(|v| !v.is_empty())
+}
+
 async fn serve(args: ServeArgs) -> Result<()> {
-    let paths = Paths::new(args.data.clone());
-    let db = paths.load().with_context(|| format!("loading data dir {}", args.data.display()))?;
-    let state = AppState::new(paths, db, LlmConfig::from_env());
-    if args.offline {
-        state.force_offline();
-    }
-    if state.is_offline() {
-        tracing::info!("Offline mode: only local models, no internet sharing, no Telegram");
-    }
-    let env_token = args.telegram_token.as_deref().map(str::trim).filter(|t| !t.is_empty());
-    if let Some(token) = env_token {
-        let cfg = rooftop::tgbot::BotConfig {
+    let env = Config::from_env();
+    let bot_token = given(&args.telegram_token);
+    let config = Config {
+        offline: args.offline || env.offline,
+        telegram_api: args.telegram_api.clone(),
+        telegram_bot: bot_token.map(|token| BotConfig {
             token: token.to_string(),
             api_base: args.telegram_api.clone(),
             allowed_chats: args.telegram_chat.clone(),
-            source: rooftop::tgbot::BotSource::Env,
-        };
-        rooftop::tgbot::set_env_bot(&state, cfg)?;
+            source: BotSource::Env,
+        }),
+        ..env
+    };
+    let paths = Paths::new(args.data.clone());
+    let db = paths.load().with_context(|| format!("loading data dir {}", args.data.display()))?;
+    let state = AppState::new(paths, db, config);
+    if state.is_offline() {
+        tracing::info!("Offline mode: only local models, no internet sharing, no Telegram");
     }
-    let relay_hub = match args.relay_domain.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
-        Some(_) if state.is_offline() => {
-            anyhow::bail!("--offline can't be combined with --relay-domain (a relay hub is an internet service)")
-        }
-        Some(domain) => {
-            let bot_token = args.relay_bot_token.as_deref().map(str::trim).filter(|t| !t.is_empty());
-            if bot_token.is_some() && bot_token == env_token {
-                anyhow::bail!("ROOFTOP_RELAY_BOT_TOKEN must be another bot than TELEGRAM_BOT_TOKEN (a bot token allows one poller)");
-            }
-            let hub = rooftop::relay_hub::Hub::new(rooftop::relay_hub::HubConfig {
-                domain: domain.to_string(),
-                data_dir: args.data.clone(),
-                trust_proxy: args.trust_proxy,
-                max_accounts: args.relay_max_accounts,
-                bot: bot_token.map(|t| rooftop::relay_tg::SharedBotConfig { token: t.to_string(), api_base: args.telegram_api.clone() }),
-            })?;
-            hub.start();
-            tracing::info!("relay hub for *.{domain}");
-            Some(hub)
-        }
+    let relay_hub = match given(&args.relay_domain) {
+        Some(_) if state.is_offline() => bail!("--offline can't be combined with --relay-domain (a relay hub is an internet service)"),
+        Some(domain) => Some(start_hub(&args, domain, bot_token)?),
         None => None,
     };
     for dir in args.import.iter().filter(|d| !d.as_os_str().is_empty()) {
-        match rooftop::imports::run(&state, dir.clone(), rooftop::import::Placement::Copy, rooftop::imports::log_progress()).await {
-            Ok((rec, created)) => {
-                let has_chat = state.db.read().await.chats.values().any(|c| c.export_id == rec.id);
-                if !has_chat
-                    && let Some(persona) = default_persona(&rec.export)
-                    && let Ok(chat) = server::make_chat(&rec, &persona, None, None, "")
-                {
-                    state.paths.save_chat(&chat)?;
-                    state.db.write().await.chats.insert(chat.id.clone(), chat);
-                }
-                tracing::info!(
-                    "{} export `{}` from {}",
-                    if created { "imported" } else { "already have" },
-                    rec.export.title,
-                    dir.display()
-                );
-            }
-            Err(e) => tracing::error!("import of {} failed: {e:#}", dir.display()),
+        if let Err(e) = import(&state, dir).await {
+            tracing::error!("import of {} failed: {e:#}", dir.display());
         }
     }
     let app = server::router(
@@ -205,37 +176,63 @@ async fn serve(args: ServeArgs) -> Result<()> {
     let bound = listener.local_addr().with_context(|| format!("binding {}", args.addr))?;
     if bound.ip().is_unspecified() {
         // All interfaces: show the address other devices on the network (Wi-Fi/LAN) can open.
-        let ip = rooftop::sharing::lan_ip().map_or(std::net::IpAddr::from([127, 0, 0, 1]), std::net::IpAddr::V4);
-        tracing::info!("iRoof.top listening on http://{}", std::net::SocketAddr::new(ip, bound.port()));
+        let ip = sharing::lan_ip().map_or(IpAddr::from([127, 0, 0, 1]), IpAddr::V4);
+        tracing::info!("iRoof.top listening on http://{}", SocketAddr::new(ip, bound.port()));
     } else {
         tracing::info!("iRoof.top listening on http://{bound}");
     }
     // The owner UI is only on this computer: offer local network / internet sharing of the links.
     if bound.ip().is_loopback() {
-        rooftop::sharing::init(&state, bound).await;
+        sharing::init(&state, bound).await;
     }
-    // Media sizes for exports imported before 0.5.3, so the chat doesn't jump.
-    tokio::spawn(rooftop::imgsize::backfill(state.clone()));
-    if env_token.is_none() {
-        let st = state.clone();
-        tokio::spawn(async move {
-            let _g = st.control.lock().await;
-            if let Err(e) = rooftop::tgbot::apply(&st).await {
-                tracing::warn!("Telegram: {e:#}");
-            }
-        });
-    }
-    axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
-        .with_graceful_shutdown(async {
-            let ctrl_c = tokio::signal::ctrl_c();
-            #[cfg(unix)]
-            {
-                let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("signal");
-                tokio::select! { _ = ctrl_c => {}, _ = term.recv() => {} }
-            }
-            #[cfg(not(unix))]
-            let _ = ctrl_c.await;
-        })
-        .await?;
+    tokio::spawn(async move {
+        if let Err(e) = telegram::apply(&state).await {
+            tracing::warn!("Telegram: {e:#}");
+        }
+    });
+    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(stop_signal()).await?;
     Ok(())
+}
+
+fn start_hub(args: &ServeArgs, domain: &str, own_bot: Option<&str>) -> Result<Arc<Hub>> {
+    let bot_token = given(&args.relay_bot_token);
+    if bot_token.is_some() && bot_token == own_bot {
+        bail!("ROOFTOP_RELAY_BOT_TOKEN must be another bot than TELEGRAM_BOT_TOKEN (a bot token allows one poller)");
+    }
+    let hub = Hub::new(HubConfig {
+        domain: domain.to_string(),
+        data_dir: args.data.clone(),
+        trust_proxy: args.trust_proxy,
+        max_accounts: args.relay_max_accounts,
+        bot: bot_token.map(|t| SharedBotConfig { token: t.to_string(), api_base: args.telegram_api.clone() }),
+    })?;
+    hub.start();
+    tracing::info!("relay hub for *.{domain}");
+    Ok(hub)
+}
+
+/// Imports an export (unless it is already here) and opens a chat with its main person.
+async fn import(state: &AppState, dir: &Path) -> Result<()> {
+    let (rec, created) = jobs::run(state, dir.to_path_buf(), Placement::Copy, jobs::log_progress()).await?;
+    let has_chat = state.db.read().await.chats.values().any(|c| c.export_id == rec.id);
+    if !has_chat && let Some(persona) = rec.export.default_persona() {
+        let chat = Chat::with_persona(&rec.id, &rec.export, persona, None)?;
+        state.paths.save_chat(&chat)?;
+        state.db.write().await.chats.insert(chat.id.clone(), chat);
+    }
+    let what = if created { "imported" } else { "already have" };
+    tracing::info!("{what} export `{}` from {}", rec.export.title, dir.display());
+    Ok(())
+}
+
+/// Resolves on Ctrl-C, and on SIGTERM where there is one.
+async fn stop_signal() {
+    let ctrl_c = tokio::signal::ctrl_c();
+    #[cfg(unix)]
+    {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("signal");
+        tokio::select! { _ = ctrl_c => {}, _ = term.recv() => {} }
+    }
+    #[cfg(not(unix))]
+    let _ = ctrl_c.await;
 }

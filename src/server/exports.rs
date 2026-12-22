@@ -1,35 +1,22 @@
 //! Imported exports: details, deletion and the media library's descriptions.
 
 use super::{ApiError, ApiResult, S, bad};
+use crate::media::{describe, frames};
 use crate::state::AppState;
 use crate::store::ExportRecord;
-use anyhow::anyhow;
+use crate::util::one_line;
 use axum::Json;
 use axum::extract::{Path, State};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::sync::Arc;
 
-pub(crate) fn export_summary(rec: &ExportRecord) -> Value {
-    let e = &rec.export;
-    json!({
-        "id": rec.id,
-        "title": e.title,
-        "imported_at": rec.imported_at,
-        "participants": e.participants,
-        "exporter": e.exporter(),
-        "messages": e.messages.len(),
-        "library": e.library.len(),
-        "described": e.library.iter().filter(|i| i.description.is_some()).count(),
-        "blank": e.blank,
-    })
-}
-
 pub(super) async fn get_export(State(st): S, Path(id): Path<String>) -> ApiResult {
-    let rec = st.db.read().await.exports.get(&id).cloned().ok_or_else(|| anyhow!("export not found"))?;
-    let mut v = export_summary(&rec);
+    let rec = st.export(&id).await?;
+    let mut v = rec.summary();
     // Without ffmpeg, GIFs and videos can be described only from a thumbnail.
-    v["ffmpeg"] = json!(crate::frames::ffmpeg().is_some());
+    v["ffmpeg"] = json!(frames::ffmpeg().is_some());
     let dir = st.paths.export_files(&id);
     v["library_items"] = tokio::task::spawn_blocking(move || {
         let items: Vec<Value> = rec
@@ -38,31 +25,18 @@ pub(super) async fn get_export(State(st): S, Path(id): Path<String>) -> ApiResul
             .iter()
             .map(|i| {
                 let mut item = json!(i);
-                item["describable"] = json!(crate::describe::can_describe(&dir, i));
+                item["describable"] = json!(describe::can_describe(&dir, i));
                 item
             })
             .collect();
         json!(items)
     })
-    .await
-    .map_err(anyhow::Error::from)?;
+    .await?;
     Ok(Json(v))
 }
 
 pub(super) async fn delete_export(State(st): S, Path(id): Path<String>) -> ApiResult {
-    let mut db = st.db.write().await;
-    db.exports.remove(&id).ok_or_else(|| anyhow!("export not found"))?;
-    let chats: Vec<String> = db.chats.values().filter(|c| c.export_id == id).map(|c| c.id.clone()).collect();
-    for c in &chats {
-        db.chats.remove(c);
-        st.paths.delete_chat(c)?;
-    }
-    let shares: Vec<String> = db.shares.values().filter(|s| chats.contains(&s.chat_id)).map(|s| s.id.clone()).collect();
-    for s in &shares {
-        db.shares.remove(s);
-        st.paths.delete_share(s)?;
-    }
-    st.paths.delete_export(&id)?;
+    let chats = st.db.write().await.remove_export(&st.paths, &id)?;
     Ok(Json(json!({"ok": true, "deleted_chats": chats})))
 }
 
@@ -74,33 +48,29 @@ pub(super) struct DescribeReq {
     force: bool,
 }
 
-/// Replaces library descriptions of an export and persists it.
-async fn set_descriptions(st: &AppState, id: &str, updates: &[(String, Option<String>)]) -> Result<(), ApiError> {
+/// Changes library descriptions of an export (`None` clears one) and saves them.
+async fn set_descriptions(st: &AppState, id: &str, updates: &HashMap<String, Option<String>>) -> Result<(), ApiError> {
     // Merge into the current record (it may have changed meanwhile).
     let mut db = st.db.write().await;
-    let cur = db.exports.get(id).cloned().ok_or_else(|| anyhow!("export not found"))?;
-    let mut new = (*cur).clone();
-    for item in new.export.library.iter_mut() {
-        if let Some((_, d)) = updates.iter().find(|(i, _)| *i == item.id) {
-            item.description = d.clone();
+    let mut rec = ExportRecord::clone(db.export(id)?);
+    for item in rec.export.library.iter_mut() {
+        if let Some(description) = updates.get(&item.id) {
+            item.description = description.clone();
         }
     }
-    // Serializing a big export takes a while: keep it off the async workers.
-    let (paths, new) = (st.paths.clone(), Arc::new(new));
-    let saved = new.clone();
-    tokio::task::spawn_blocking(move || paths.save_export(&saved)).await.map_err(anyhow::Error::from)??;
-    db.exports.insert(id.to_string(), new);
+    st.paths.save_descriptions(&rec)?;
+    db.exports.insert(id.to_string(), Arc::new(rec));
     Ok(())
 }
 
 pub(super) async fn describe_export(State(st): S, Path(id): Path<String>, body: Option<Json<DescribeReq>>) -> ApiResult {
     let req = body.map(|Json(b)| b).unwrap_or_default();
-    let rec = st.db.read().await.exports.get(&id).cloned().ok_or_else(|| anyhow!("export not found"))?;
+    let rec = st.export(&id).await?;
     let cfg = st.media_llm_config().await;
-    let sel = crate::describe::Selection { ids: req.ids, force: req.force };
-    let (described, failed) = crate::describe::describe_library(&st.llm, &cfg, &st.paths.export_files(&id), &rec.export, &sel).await;
+    let sel = describe::Selection { ids: req.ids, force: req.force };
+    let (described, failed) = describe::describe_library(&st.llm, &cfg, &st.paths.export_files(&id), &rec.export, &sel).await;
     if !described.is_empty() {
-        let updates: Vec<(String, Option<String>)> = described.iter().map(|(i, d)| (i.clone(), Some(d.clone()))).collect();
+        let updates = described.iter().map(|(id, d)| (id.clone(), Some(d.clone()))).collect();
         set_descriptions(&st, &id, &updates).await?;
     }
     let items: serde_json::Map<String, Value> = described.iter().map(|(i, d)| (i.clone(), json!(d))).collect();
@@ -118,14 +88,13 @@ pub(super) async fn patch_library_item(
     Path((id, item)): Path<(String, String)>,
     Json(p): Json<DescriptionPatch>,
 ) -> ApiResult {
-    let exists = st.db.read().await.exports.get(&id).is_some_and(|r| r.export.library.iter().any(|i| i.id == item));
-    if !exists {
+    if st.export(&id).await?.export.library_item(&item).is_none() {
         return Err(bad("unknown library item"));
     }
-    let d = p.description.map(|d| d.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|d| !d.is_empty());
+    let d = p.description.map(|d| one_line(&d)).filter(|d| !d.is_empty());
     if d.as_ref().is_some_and(|d| d.chars().count() > 1000) {
         return Err(bad("description is longer than 1000 characters"));
     }
-    set_descriptions(&st, &id, &[(item.clone(), d.clone())]).await?;
+    set_descriptions(&st, &id, &HashMap::from([(item.clone(), d.clone())])).await?;
     Ok(Json(json!({"id": item, "description": d})))
 }

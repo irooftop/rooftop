@@ -3,7 +3,7 @@
 use rooftop::chat::{Chat, Event};
 use rooftop::import::import_dir;
 use rooftop::model::{MediaKind, Message};
-use rooftop::prompt::{PromptOptions, build, search};
+use rooftop::persona::prompt::{PromptOptions, build, search};
 use serde_json::Value;
 use std::path::Path;
 
@@ -243,7 +243,7 @@ fn compaction_is_planned_then_memory_keeps_prefix_stable() {
     assert!(plan.to > 0 && plan.to < p.total_turns);
     assert!(plan.transcript.contains("Jonas Weber"));
     assert!(plan.transcript.contains("Define emergency."));
-    let req = rooftop::prompt::summary_request(&c, None, &plan.transcript);
+    let req = rooftop::persona::prompt::summary_request(&c, None, &plan.transcript);
     assert_eq!(req.len(), 2);
 
     c.memory = Some(rooftop::chat::Memory { turns: plan.to, summary: "Jonas is cooking lasagna.".into(), updated_at: String::new() });

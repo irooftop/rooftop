@@ -34,8 +34,9 @@ async fn setup(password: Option<&str>) -> Option<Env> {
     // Unreachable endpoint: these tests never ask the persona to answer.
     let llm = LlmConfig { base_url: "http://127.0.0.1:9/v1".into(), api_key: String::new(), model: "test".into(), temperature: None };
     let state = AppState::new(paths, db, llm);
-    let (rec, _) = server::import_into_store(&state, src).await.unwrap();
-    let chat = server::make_chat(&rec, "Jonas Weber", None, None, "secret owner notes").map_err(|_| ()).unwrap();
+    let (rec, _) = rooftop::import::jobs::run_copy(&state, src).await.unwrap();
+    let mut chat = rooftop::chat::Chat::with_persona(&rec.id, &rec.export, "Jonas Weber", None).unwrap();
+    chat.notes = "secret owner notes".into();
     let chat_id = chat.id.clone();
     state.paths.save_chat(&chat).unwrap();
     state.db.write().await.chats.insert(chat.id.clone(), chat);

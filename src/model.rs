@@ -1,9 +1,10 @@
-//! Normalized, transport-independent representation of a Telegram chat.
+//! Normalized representation of an exported chat, the same for Telegram and WhatsApp.
 
+use crate::util::{one_line, truncate};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MediaKind {
     Photo,
@@ -57,6 +58,16 @@ impl MediaKind {
     /// Media that can be re-sent by the persona through `send_media`.
     pub fn is_resendable(self) -> bool {
         matches!(self, MediaKind::Photo | MediaKind::Video | MediaKind::RoundVideo | MediaKind::Voice | MediaKind::Audio | MediaKind::File)
+    }
+
+    /// Stickers and GIFs: what the picker offers and visitors may send.
+    pub fn is_pickable(self) -> bool {
+        matches!(self, MediaKind::Sticker | MediaKind::Gif)
+    }
+
+    /// Media that become library items (the rest are cards: location, poll, …).
+    pub fn in_library(self) -> bool {
+        self.is_resendable() || self.is_pickable()
     }
 }
 
@@ -154,9 +165,9 @@ fn is_false(b: &bool) -> bool {
 impl Message {
     /// One-line preview used in reply hints and search results.
     pub fn preview(&self, max: usize) -> String {
-        let mut s = if !self.text.trim().is_empty() {
+        let s = if !self.text.trim().is_empty() {
             // Collapse line breaks and runs of spaces: "Schema.\n\nMy DB." → "Schema. My DB."
-            self.text.split_whitespace().collect::<Vec<_>>().join(" ")
+            one_line(&self.text)
         } else if let Some(m) = &self.media {
             match m.title.as_deref().filter(|t| *t != "GIF") {
                 Some(t) => format!("[{} \"{t}\"]", m.kind().label()),
@@ -167,10 +178,7 @@ impl Message {
         } else {
             String::new()
         };
-        if s.chars().count() > max {
-            s = s.chars().take(max).collect::<String>() + "…";
-        }
-        s
+        truncate(&s, max)
     }
 }
 
@@ -190,13 +198,28 @@ pub struct LibraryItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     /// Pixel size (width, height) of the photo, or of the poster of a video or GIF, for the
-    /// chat to reserve its box ([`crate::imgsize`]).
+    /// chat to reserve its box ([`crate::media::size`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<[u32; 2]>,
     /// Message ids where this item was used.
     pub uses: Vec<i64>,
     /// Usage count per sender.
     pub senders: BTreeMap<String, u32>,
+}
+
+impl LibraryItem {
+    /// This item as the media of a new message. Its description stays in the library.
+    pub fn to_media(&self) -> Media {
+        Media {
+            kind: Some(self.kind),
+            library_id: Some(self.id.clone()),
+            file: self.file.clone(),
+            thumb: self.thumb.clone(),
+            title: self.title.clone(),
+            size: self.size,
+            ..Default::default()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -207,7 +230,7 @@ pub struct Participant {
     pub messages: u32,
 }
 
-/// A parsed Telegram export.
+/// A parsed export.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ChatExport {
     pub title: String,
@@ -223,6 +246,27 @@ pub struct ChatExport {
 impl ChatExport {
     pub fn library_item(&self, id: &str) -> Option<&LibraryItem> {
         self.library.iter().find(|i| i.id == id)
+    }
+
+    pub fn participant(&self, name: &str) -> Option<&Participant> {
+        self.participants.iter().find(|p| p.name == name)
+    }
+
+    /// Avatar path of a participant, relative to the export root.
+    pub fn avatar(&self, name: &str) -> Option<&str> {
+        self.participant(name)?.avatar.as_deref()
+    }
+
+    /// The highest message id. Messages of a live chat continue after it.
+    pub fn last_id(&self) -> i64 {
+        self.messages.iter().map(|m| m.id).max().unwrap_or(0)
+    }
+
+    /// Whom the LLM speaks as unless told otherwise: the person the chat is titled after,
+    /// else anyone but the exporter.
+    pub fn default_persona(&self) -> Option<&str> {
+        let titled = self.participant(&self.title);
+        titled.or_else(|| self.participants.iter().find(|p| Some(p.name.as_str()) != self.exporter())).map(|p| p.name.as_str())
     }
 
     /// Best guess at who created the export: in a personal chat the export is

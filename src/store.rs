@@ -10,14 +10,17 @@
 //! ```
 
 use crate::chat::Chat;
+use crate::error::NotFound;
 use crate::llm::LlmConfig;
 use crate::mcp::McpConfig;
 use crate::model::ChatExport;
-use crate::share::Share;
+use crate::share::{GuestSession, Share};
+use crate::util::{JsonStyle, now_string, read_json, record_id, write_json};
 use anyhow::{Context, Result};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -26,9 +29,30 @@ pub struct ExportRecord {
     pub id: String,
     pub imported_at: String,
     /// Content fingerprint used to skip duplicate imports.
-    #[serde(default)]
     pub fingerprint: String,
     pub export: ChatExport,
+}
+
+impl ExportRecord {
+    pub fn new(fingerprint: String, export: ChatExport) -> Self {
+        Self { id: record_id(), imported_at: now_string(), fingerprint, export }
+    }
+
+    /// The export without its messages and library, for the UI.
+    pub fn summary(&self) -> Value {
+        let e = &self.export;
+        json!({
+            "id": self.id,
+            "title": e.title,
+            "imported_at": self.imported_at,
+            "participants": e.participants,
+            "exporter": e.exporter(),
+            "messages": e.messages.len(),
+            "library": e.library.len(),
+            "described": e.library.iter().filter(|i| i.description.is_some()).count(),
+            "blank": e.blank,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -83,7 +107,7 @@ pub struct SharingSettings {
     pub name: String,
     /// Account secret at the relay. Never sent to the browser.
     pub secret: String,
-    /// Relay base URL, empty: `ROOFTOP_RELAY_URL`, then `https://iroof.top`.
+    /// Relay base URL, empty: [`crate::config::Config::relay_url`].
     pub relay_url: String,
 }
 
@@ -110,38 +134,110 @@ pub struct Db {
     pub settings: Settings,
 }
 
+/// Lookups that name what is missing, and deletions with everything that depends on the record.
+impl Db {
+    pub fn export(&self, id: &str) -> Result<&Arc<ExportRecord>, NotFound> {
+        self.exports.get(id).ok_or(NotFound("export"))
+    }
+
+    pub fn chat(&self, id: &str) -> Result<&Chat, NotFound> {
+        self.chats.get(id).ok_or(NotFound("chat"))
+    }
+
+    pub fn chat_mut(&mut self, id: &str) -> Result<&mut Chat, NotFound> {
+        self.chats.get_mut(id).ok_or(NotFound("chat"))
+    }
+
+    pub fn share(&self, id: &str) -> Result<&Share, NotFound> {
+        self.shares.get(id).ok_or(NotFound("share"))
+    }
+
+    fn chat_ids(&self, matches: impl Fn(&Chat) -> bool) -> Vec<String> {
+        self.chats.values().filter(|c| matches(c)).map(|c| c.id.clone()).collect()
+    }
+
+    fn drop_chat(&mut self, paths: &Paths, id: &str) -> Result<()> {
+        self.chats.remove(id);
+        paths.delete_chat(id)
+    }
+
+    /// Deletes a chat. The owner's chat takes its share links with it (and its blank export,
+    /// which nothing else can use), a visitor conversation the sessions that point at it.
+    pub fn remove_chat(&mut self, paths: &Paths, id: &str) -> Result<()> {
+        let chat = self.chat(id)?.clone();
+        self.drop_chat(paths, id)?;
+        if let Some(guest) = chat.guest {
+            if let Some(share) = self.shares.get_mut(&guest.share_id) {
+                share.forget_chat(id);
+                paths.save_share(share)?;
+            }
+            return Ok(());
+        }
+        let shares: Vec<String> = self.shares.values().filter(|s| s.chat_id == id).map(|s| s.id.clone()).collect();
+        for share in &shares {
+            self.remove_share(paths, share)?;
+        }
+        let blank = self.exports.get(&chat.export_id).is_some_and(|r| r.export.blank);
+        if blank && !self.chats.values().any(|c| c.export_id == chat.export_id) {
+            self.exports.remove(&chat.export_id);
+            paths.delete_export(&chat.export_id)?;
+        }
+        Ok(())
+    }
+
+    /// Deletes an export with its chats and their share links. Returns the ids of the chats.
+    pub fn remove_export(&mut self, paths: &Paths, id: &str) -> Result<Vec<String>> {
+        self.export(id)?;
+        let chats = self.chat_ids(|c| c.export_id == id);
+        for chat in &chats {
+            // The visitor conversations go with the owner's chat they belong to.
+            if self.chats.contains_key(chat) {
+                self.remove_chat(paths, chat)?;
+            }
+        }
+        self.exports.remove(id);
+        paths.delete_export(id)?;
+        Ok(chats)
+    }
+
+    /// Deletes a share link with its visitor conversations.
+    pub fn remove_share(&mut self, paths: &Paths, id: &str) -> Result<()> {
+        let mut share = self.shares.remove(id).ok_or(NotFound("share"))?;
+        self.end_all_sessions(paths, &mut share)?;
+        paths.delete_share(id)
+    }
+
+    /// Deletes all visitor conversations of `share`, a copy the caller stores back.
+    pub fn end_all_sessions(&mut self, paths: &Paths, share: &mut Share) -> Result<()> {
+        for chat in self.chat_ids(|c| c.guest.as_ref().is_some_and(|g| g.share_id == share.id)) {
+            self.drop_chat(paths, &chat)?;
+        }
+        share.sessions.clear();
+        share.room_chat_id = None;
+        Ok(())
+    }
+
+    /// Ends the visitor sessions of `share` (a copy the caller stores back) that match. Their
+    /// conversations are deleted, unless others still use them (a room).
+    pub fn end_sessions(&mut self, paths: &Paths, share: &mut Share, matches: impl Fn(&GuestSession) -> bool) -> Result<()> {
+        let ended: Vec<GuestSession> = share.sessions.extract_if(.., |s| matches(s)).collect();
+        for s in ended {
+            if !share.sessions.iter().any(|other| other.chat_id == s.chat_id) {
+                self.drop_chat(paths, &s.chat_id)?;
+                share.forget_chat(&s.chat_id);
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone)]
 pub struct Paths {
     pub root: PathBuf,
 }
 
-/// Serializes straight into a temporary file and renames it over `path`,
-/// so a crash never leaves a half-written file and big values are never buffered in memory.
-fn write_json_atomic(path: &Path, value: &impl Serialize, pretty: bool) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4().simple()));
-    let write = || -> Result<()> {
-        let mut w = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&tmp)?);
-        if pretty {
-            serde_json::to_writer_pretty(&mut w, value)?
-        } else {
-            serde_json::to_writer(&mut w, value)?
-        }
-        w.flush()?;
-        Ok(())
-    };
-    if let Err(e) = write() {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e.context(format!("writing {}", tmp.display())));
-    }
-    std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))?;
-    Ok(())
-}
-
 /// Library descriptions by item id.
-pub type Descriptions = BTreeMap<String, String>;
+type Descriptions = BTreeMap<String, String>;
 
 impl Paths {
     pub fn new(root: PathBuf) -> Self {
@@ -170,55 +266,21 @@ impl Paths {
     }
 
     pub fn load(&self) -> Result<Db> {
-        std::fs::create_dir_all(self.root.join("exports"))?;
-        std::fs::create_dir_all(self.root.join("chats"))?;
-        std::fs::create_dir_all(self.root.join("shares"))?;
+        // Uploads and unpacked archives of the previous run.
         let _ = std::fs::remove_dir_all(self.tmp());
-        let mut db = Db::default();
-        if let Ok(bytes) = std::fs::read(self.settings()) {
-            db.settings = serde_json::from_slice(&bytes).context("parsing settings.json")?;
-        }
-        for e in std::fs::read_dir(self.root.join("exports"))?.flatten() {
-            let p = e.path().join("export.json");
-            match self.read_export(&p) {
-                Ok(rec) => {
-                    db.exports.insert(rec.id.clone(), Arc::new(rec));
-                }
-                Err(err) => tracing::warn!("skipping {}: {err:#}", p.display()),
-            }
-        }
-        for e in std::fs::read_dir(self.root.join("chats"))?.flatten() {
-            let p = e.path();
-            if p.extension().and_then(|x| x.to_str()) != Some("json") {
-                continue;
-            }
-            match std::fs::read(&p).map_err(anyhow::Error::from).and_then(|b| Ok(serde_json::from_slice::<Chat>(&b)?)) {
-                Ok(c) => {
-                    db.chats.insert(c.id.clone(), c);
-                }
-                Err(err) => tracing::warn!("skipping {}: {err:#}", p.display()),
-            }
-        }
-        for e in std::fs::read_dir(self.root.join("shares"))?.flatten() {
-            let p = e.path();
-            if p.extension().and_then(|x| x.to_str()) != Some("json") {
-                continue;
-            }
-            match std::fs::read(&p).map_err(anyhow::Error::from).and_then(|b| Ok(serde_json::from_slice::<Share>(&b)?)) {
-                Ok(s) => {
-                    db.shares.insert(s.id.clone(), s);
-                }
-                Err(err) => tracing::warn!("skipping {}: {err:#}", p.display()),
-            }
-        }
-        Ok(db)
+        let exports = subpaths(&self.root.join("exports"))?.into_iter().map(|dir| dir.join("export.json"));
+        Ok(Db {
+            exports: load_all(exports, |p| self.read_export(p), |r| r.id.clone()).into_iter().map(|(id, r)| (id, Arc::new(r))).collect(),
+            chats: load_all(json_files(&self.root.join("chats"))?, read_required::<Chat>, |c| c.id.clone()),
+            shares: load_all(json_files(&self.root.join("shares"))?, read_required::<Share>, |s| s.id.clone()),
+            settings: read_json(&self.settings())?.unwrap_or_default(),
+        })
     }
 
     /// Reads an export and applies the descriptions saved next to it, if any.
     fn read_export(&self, path: &Path) -> Result<ExportRecord> {
-        let mut rec: ExportRecord = serde_json::from_slice(&std::fs::read(path)?)?;
-        if let Ok(bytes) = std::fs::read(self.descriptions(&rec.id)) {
-            let saved: Descriptions = serde_json::from_slice(&bytes).context("parsing descriptions.json")?;
+        let mut rec: ExportRecord = read_required(path)?;
+        if let Some(saved) = read_json::<Descriptions>(&self.descriptions(&rec.id))? {
             for item in rec.export.library.iter_mut() {
                 item.description = saved.get(&item.id).cloned();
             }
@@ -227,49 +289,78 @@ impl Paths {
     }
 
     pub fn save_settings(&self, s: &Settings) -> Result<()> {
-        write_json_atomic(&self.settings(), s, true)
+        write_json(&self.settings(), s, JsonStyle::Pretty)
     }
     pub fn save_export(&self, rec: &ExportRecord) -> Result<()> {
-        write_json_atomic(&self.export_dir(&rec.id).join("export.json"), rec, false)
+        write_json(&self.export_dir(&rec.id).join("export.json"), rec, JsonStyle::Compact)
     }
-    /// Saves all descriptions of an export (the complete set replaces the previous one).
-    pub fn save_descriptions(&self, id: &str, descriptions: &Descriptions) -> Result<()> {
-        write_json_atomic(&self.descriptions(id), descriptions, false)
+    /// Saves the descriptions of an export's library (the complete set replaces the previous one).
+    pub fn save_descriptions(&self, rec: &ExportRecord) -> Result<()> {
+        let all: Descriptions = rec.export.library.iter().filter_map(|i| Some((i.id.clone(), i.description.clone()?))).collect();
+        write_json(&self.descriptions(&rec.id), &all, JsonStyle::Compact)
     }
     pub fn save_chat(&self, chat: &Chat) -> Result<()> {
-        write_json_atomic(&self.chat(&chat.id), chat, false)
+        write_json(&self.chat(&chat.id), chat, JsonStyle::Compact)
     }
     /// Deletes a chat file and the media created in that chat (`files/generated/<id>/`).
     pub fn delete_chat(&self, id: &str) -> Result<()> {
-        let p = self.chat(id);
-        if p.exists() {
-            std::fs::remove_file(p)?;
-        }
-        if !id.is_empty() && !id.contains(['/', '\\', '.']) {
-            for e in std::fs::read_dir(self.root.join("exports")).into_iter().flatten().flatten() {
-                let dir = e.path().join("files").join("generated").join(id);
-                if dir.is_dir() {
-                    std::fs::remove_dir_all(dir)?;
-                }
-            }
+        remove_file(&self.chat(id))?;
+        for export in subpaths(&self.root.join("exports"))? {
+            remove_dir(&export.join("files").join("generated").join(id))?;
         }
         Ok(())
     }
     pub fn save_share(&self, share: &Share) -> Result<()> {
-        write_json_atomic(&self.share(&share.id), share, true)
+        write_json(&self.share(&share.id), share, JsonStyle::Pretty)
     }
     pub fn delete_share(&self, id: &str) -> Result<()> {
-        let p = self.share(id);
-        if p.exists() {
-            std::fs::remove_file(p)?;
-        }
-        Ok(())
+        remove_file(&self.share(id))
     }
     pub fn delete_export(&self, id: &str) -> Result<()> {
-        let p = self.export_dir(id);
-        if p.exists() {
-            std::fs::remove_dir_all(p)?;
-        }
-        Ok(())
+        remove_dir(&self.export_dir(id))
     }
+}
+
+/// The entries of `dir`, none when it doesn't exist yet.
+fn subpaths(dir: &Path) -> Result<Vec<PathBuf>> {
+    match std::fs::read_dir(dir) {
+        Ok(entries) => Ok(entries.flatten().map(|e| e.path()).collect()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e).with_context(|| format!("reading {}", dir.display())),
+    }
+}
+
+fn json_files(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut files = subpaths(dir)?;
+    files.retain(|p| p.extension().is_some_and(|x| x == "json"));
+    Ok(files)
+}
+
+fn read_required<T: DeserializeOwned>(path: &Path) -> Result<T> {
+    read_json(path)?.with_context(|| format!("{} is missing", path.display()))
+}
+
+/// Reads the records of `files` by id. One that can't be read is skipped, not fatal.
+fn load_all<T>(
+    files: impl IntoIterator<Item = PathBuf>,
+    read: impl Fn(&Path) -> Result<T>,
+    id: impl Fn(&T) -> String,
+) -> BTreeMap<String, T> {
+    files
+        .into_iter()
+        .filter_map(|p| read(&p).inspect_err(|e| tracing::warn!("skipping {}: {e:#}", p.display())).ok())
+        .map(|r| (id(&r), r))
+        .collect()
+}
+
+fn remove_file(path: &Path) -> Result<()> {
+    ignore_missing(std::fs::remove_file(path)).with_context(|| format!("deleting {}", path.display()))
+}
+
+fn remove_dir(path: &Path) -> Result<()> {
+    ignore_missing(std::fs::remove_dir_all(path)).with_context(|| format!("deleting {}", path.display()))
+}
+
+fn ignore_missing(r: std::io::Result<()>) -> std::io::Result<()> {
+    r.or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) })
 }

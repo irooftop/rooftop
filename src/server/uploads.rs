@@ -1,12 +1,11 @@
 //! Getting exports in: uploads in batches (web UI), one-shot uploads, imports by path
 //! (desktop app), and the background import jobs they start.
 
-use super::exports::export_summary;
 use super::{ApiError, ApiResult, Desktop, Pick, S, bad};
-use crate::import::safe_rel;
+use crate::error::NotFound;
+use crate::import::{jobs, safe_rel};
 use crate::state::AppState;
-use crate::store::ExportRecord;
-use anyhow::anyhow;
+use crate::util::random_id;
 use axum::body::Body;
 use axum::extract::{Multipart, Path, Request, State};
 use axum::http::{StatusCode, header};
@@ -18,19 +17,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 
-/// Imports an export directory the caller owns (it is copied, never moved), without progress.
-/// Returns (record, newly_created).
-pub async fn import_into_store(st: &Arc<AppState>, src: PathBuf) -> anyhow::Result<(Arc<ExportRecord>, bool)> {
-    crate::imports::run(st, src, crate::import::Placement::Copy, Arc::new(|_| {})).await
-}
-
 /// Streams the uploaded files to a temporary directory, then starts a background
 /// import job and answers `202 {"id": …}` at once: progress is `GET /api/imports/{id}`.
 ///
 /// One request carries the whole export. The web UI uses [upload sessions](create_upload)
 /// instead, so a big export travels in small batches that can be retried one by one.
 pub(super) async fn upload_export(State(st): S, mut mp: Multipart) -> ApiResult<(StatusCode, Json<Value>)> {
-    let tmp = st.paths.tmp().join(uuid::Uuid::new_v4().simple().to_string());
+    let tmp = st.paths.tmp().join(random_id(ID_LEN));
     let received = receive_files(&mut mp, &tmp.join("files")).await;
     match received {
         Ok(r) if r.files > 0 => {}
@@ -43,7 +36,7 @@ pub(super) async fn upload_export(State(st): S, mut mp: Multipart) -> ApiResult<
             return Err(e);
         }
     }
-    Ok((StatusCode::ACCEPTED, Json(json!({"id": start_import_job(&st, tmp)}))))
+    Ok((StatusCode::ACCEPTED, Json(json!({"id": jobs::start_upload(&st, tmp)}))))
 }
 
 /// `/api/local/*`, desktop app only: the native picker and imports by path.
@@ -71,39 +64,24 @@ pub(super) fn local_routes(desktop: Desktop) -> Router<Arc<AppState>> {
             "/api/local/import",
             post(|State(st): S, Json(req): Json<ImportReq>| async move {
                 let paths = req.paths;
-                let src = tokio::task::spawn_blocking(move || crate::imports::resolve_local(&paths))
-                    .await
-                    .map_err(anyhow::Error::from)?
-                    .map_err(|e| bad(format!("{e:#}")))?;
-                let job = st.imports.create();
-                let id = job.id();
+                let src = tokio::task::spawn_blocking(move || jobs::resolve_local(&paths)).await?.map_err(|e| bad(format!("{e:#}")))?;
                 let name = src.file_name().map(|n| n.to_string_lossy().into_owned());
-                tokio::spawn(crate::imports::run_local(st.clone(), job, src, UNZIP_LIMIT));
+                let id = jobs::start_local(&st, src);
                 ApiResult::<(StatusCode, Json<Value>)>::Ok((StatusCode::ACCEPTED, Json(json!({"id": id, "name": name}))))
             }),
         )
 }
 
-/// Starts the background import of the upload directory `tmp` (its `files/`), which the job removes.
-fn start_import_job(st: &Arc<AppState>, tmp: PathBuf) -> String {
-    let job = st.imports.create();
-    let id = job.id();
-    tokio::spawn(crate::imports::run_upload(st.clone(), job, tmp, UNZIP_LIMIT));
-    id
-}
-
-/// Largest total size an uploaded zip archive may unpack to.
-const UNZIP_LIMIT: u64 = 64 * 1024 * 1024 * 1024;
-
 /// Upload sessions live in `tmp/` (emptied at start-up) under this prefix.
 const UPLOAD_PREFIX: &str = "up-";
+const ID_LEN: usize = 32;
 
 /// Sessions nobody touched for this long are abandoned (a closed tab) and removed.
 const UPLOAD_MAX_IDLE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
 /// Directory of upload session `id`, if the id is well formed and the session exists.
 async fn upload_dir(st: &AppState, id: &str) -> Result<PathBuf, ApiError> {
-    let valid = id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit());
+    let valid = id.len() == ID_LEN && id.bytes().all(|b| b.is_ascii_alphanumeric());
     let dir = st.paths.tmp().join(format!("{UPLOAD_PREFIX}{id}"));
     if !valid || !tokio::fs::try_exists(dir.join("files")).await.unwrap_or(false) {
         return Err(ApiError(StatusCode::NOT_FOUND, "upload session not found: start the upload again".into()));
@@ -127,9 +105,9 @@ pub(super) async fn create_upload(State(st): S) -> ApiResult {
         }
     })
     .await;
-    let id = uuid::Uuid::new_v4().simple().to_string();
+    let id = random_id(ID_LEN);
     let dir = tmp.join(format!("{UPLOAD_PREFIX}{id}")).join("files");
-    tokio::fs::create_dir_all(&dir).await.map_err(anyhow::Error::from)?;
+    tokio::fs::create_dir_all(&dir).await?;
     Ok(Json(json!({"id": id})))
 }
 
@@ -184,10 +162,9 @@ pub(super) async fn check_upload(State(st): S, Path(id): Path<String>, body: Opt
         let staged = crate::import::parse(&files, &|_| {})?;
         Ok((crate::import::fingerprint(&staged.export), staged.export.title.clone(), staged.export.messages.len()))
     })
-    .await
-    .map_err(anyhow::Error::from)?;
+    .await?;
     let (fingerprint, title, messages) = parsed.map_err(|e| bad(format!("{e:#}")))?;
-    let existing = st.db.read().await.exports.values().find(|r| r.fingerprint == fingerprint).map(|r| export_summary(r));
+    let existing = st.db.read().await.exports.values().find(|r| r.fingerprint == fingerprint).map(|r| r.summary());
     let free = free_space(&dir);
     // The import moves the files from tmp/ into the data directory: without a copy when both
     // are on the same disk. Keep a margin for the export's JSON and the system.
@@ -196,7 +173,7 @@ pub(super) async fn check_upload(State(st): S, Path(id): Path<String>, body: Opt
     Ok(Json(json!({
         "title": title, "messages": messages, "existing": existing,
         "free_bytes": free, "needed_bytes": need, "fits": fits,
-        "data_dir": st.paths.tmp().parent().map(|p| p.display().to_string()),
+        "data_dir": st.paths.root.display().to_string(),
     })))
 }
 
@@ -225,7 +202,7 @@ pub(super) async fn finish_upload(State(st): S, Path(id): Path<String>) -> ApiRe
     let dir = upload_dir(&st, &id).await?;
     // The job owns the files from now on: take them out of the session namespace first,
     // so a repeated request can't start a second import of the same directory.
-    let job_dir = st.paths.tmp().join(uuid::Uuid::new_v4().simple().to_string());
+    let job_dir = st.paths.tmp().join(random_id(ID_LEN));
     tokio::fs::rename(&dir, &job_dir).await.map_err(|_| ApiError(StatusCode::CONFLICT, "this upload is already being imported".into()))?;
     let files = job_dir.join("files");
     let empty =
@@ -234,13 +211,13 @@ pub(super) async fn finish_upload(State(st): S, Path(id): Path<String>) -> ApiRe
         let _ = tokio::fs::remove_dir_all(&job_dir).await;
         return Err(bad("no files uploaded"));
     }
-    Ok((StatusCode::ACCEPTED, Json(json!({"id": start_import_job(&st, job_dir)}))))
+    Ok((StatusCode::ACCEPTED, Json(json!({"id": jobs::start_upload(&st, job_dir)}))))
 }
 
 /// `DELETE /api/uploads/{id}`: drops the files of an upload that won't be imported.
 pub(super) async fn cancel_upload(State(st): S, Path(id): Path<String>) -> ApiResult {
     let dir = upload_dir(&st, &id).await?;
-    tokio::fs::remove_dir_all(&dir).await.map_err(anyhow::Error::from)?;
+    tokio::fs::remove_dir_all(&dir).await?;
     Ok(Json(json!({"ok": true})))
 }
 
@@ -252,7 +229,7 @@ struct Received {
 
 /// A broken multipart body: name the real cause (axum's own message is only "Error parsing
 /// `multipart/form-data` request") and log it, so the owner can tell what happened.
-pub(crate) fn multipart_error(e: axum::extract::multipart::MultipartError, file: Option<&str>) -> ApiError {
+pub(super) fn multipart_error(e: axum::extract::multipart::MultipartError, file: Option<&str>) -> ApiError {
     let cause = e.body_text();
     let hint = if cause.contains("incomplete") || cause.contains("stream") || cause.contains("connection") {
         " (the browser stopped sending: a file could not be read, or the connection dropped)"
@@ -267,45 +244,43 @@ pub(crate) fn multipart_error(e: axum::extract::multipart::MultipartError, file:
 /// Writes the file fields of `mp` under `dest`. Each file goes to a `.part` file that is
 /// renamed when complete, so a broken request never leaves a truncated file behind.
 async fn receive_files(mp: &mut Multipart, dest: &std::path::Path) -> Result<Received, ApiError> {
-    let io = |e: std::io::Error| ApiError::from(anyhow::Error::from(e));
     let mut out = Received { files: 0, bytes: 0 };
     let mut last: Option<String> = None;
     loop {
-        let field = match mp.next_field().await {
+        let mut field = match mp.next_field().await {
             Ok(Some(f)) => f,
             Ok(None) => break,
             Err(e) => return Err(multipart_error(e, last.as_deref())),
         };
-        let mut field = field;
         let Some(name) = field.file_name().map(|s| s.replace('\\', "/")) else { continue };
         let rel = safe_rel(&name).ok_or_else(|| bad(format!("invalid file path `{name}`")))?;
         let path = dest.join(&rel);
         if let Some(p) = path.parent() {
-            tokio::fs::create_dir_all(p).await.map_err(io)?;
+            tokio::fs::create_dir_all(p).await?;
         }
         let mut part_name = path.file_name().unwrap_or_default().to_os_string();
         part_name.push(".part");
         let part = path.with_file_name(part_name);
         let written: Result<u64, ApiError> = async {
-            let mut f = tokio::io::BufWriter::new(tokio::fs::File::create(&part).await.map_err(io)?);
+            let mut f = tokio::io::BufWriter::new(tokio::fs::File::create(&part).await?);
             let mut n = 0u64;
             loop {
                 match field.chunk().await {
                     Ok(Some(chunk)) => {
                         n += chunk.len() as u64;
-                        f.write_all(&chunk).await.map_err(io)?;
+                        f.write_all(&chunk).await?;
                     }
                     Ok(None) => break,
                     Err(e) => return Err(multipart_error(e, Some(&name))),
                 }
             }
-            f.flush().await.map_err(io)?;
+            f.flush().await?;
             Ok(n)
         }
         .await;
         match written {
             Ok(n) => {
-                tokio::fs::rename(&part, &path).await.map_err(io)?;
+                tokio::fs::rename(&part, &path).await?;
                 out.files += 1;
                 out.bytes += n;
                 last = Some(name);
@@ -320,6 +295,6 @@ async fn receive_files(mp: &mut Multipart, dest: &std::path::Path) -> Result<Rec
 }
 
 pub(super) async fn get_import(State(st): S, Path(id): Path<String>) -> ApiResult {
-    let snap = st.imports.get(&id).ok_or_else(|| anyhow!("import not found"))?;
+    let snap = st.imports.get(&id).ok_or(NotFound("import"))?;
     Ok(Json(json!(snap)))
 }

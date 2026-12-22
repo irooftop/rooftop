@@ -38,7 +38,7 @@ fn untitled(svg: &str) -> String {
     out
 }
 
-pub(crate) async fn index() -> Response {
+pub(super) async fn index() -> Response {
     page(INDEX_HTML.as_str())
 }
 
@@ -55,16 +55,16 @@ static GUEST_GATE_HTML: std::sync::LazyLock<String> = std::sync::LazyLock::new(|
 static GUEST_CHAT_HTML: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| guest_html("chat"));
 
 /// `/s/{slug}`: the start page of a share link.
-pub(crate) async fn guest_gate_index() -> Response {
+pub(super) async fn guest_gate_index() -> Response {
     page(GUEST_GATE_HTML.as_str())
 }
 
 /// `/s/{slug}/{token}`: a visitor's conversation.
-pub(crate) async fn guest_chat_index() -> Response {
+pub(super) async fn guest_chat_index() -> Response {
     page(GUEST_CHAT_HTML.as_str())
 }
 
-pub(super) fn page(html: &'static str) -> Response {
+fn page(html: &'static str) -> Response {
     let mut r = asset(html, "text/html; charset=utf-8");
     let h = r.headers_mut();
     // Share URLs carry a secret session token: never leak it via Referer.

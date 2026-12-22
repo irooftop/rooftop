@@ -69,7 +69,7 @@ async fn offline_refuses_remote_models_and_keeps_relay_and_telegram_off() {
 
     // The relay and the Telegram bot are not started, even though both are switched on.
     rooftop::sharing::init(&state, "127.0.0.1:1".parse().unwrap()).await;
-    rooftop::tgbot::apply(&state).await.unwrap();
+    rooftop::telegram::apply(&state).await.unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(hub_hits.load(Ordering::SeqCst), 0, "the relay was contacted");
     assert!(state.telegram.read().unwrap().is_none(), "the Telegram bot was started");

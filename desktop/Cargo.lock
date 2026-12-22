@@ -3253,7 +3253,7 @@ dependencies = [
 
 [[package]]
 name = "rooftop"
-version = "0.5.11"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -3283,13 +3283,12 @@ dependencies = [
  "tower-http 0.7.1",
  "tracing",
  "tracing-subscriber",
- "uuid",
  "zip",
 ]
 
 [[package]]
 name = "rooftop-desktop"
-version = "0.5.11"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "axum",

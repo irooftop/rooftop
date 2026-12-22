@@ -10,7 +10,7 @@ use rooftop::llm::LlmConfig;
 use rooftop::server::{self, ServerOptions};
 use rooftop::state::AppState;
 use rooftop::store::Paths;
-use rooftop::tgbot::{self, BotConfig};
+use rooftop::telegram::{self, BotConfig};
 use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -162,8 +162,8 @@ async fn visitor_messages_relay_to_telegram_with_reply_and_ai_buttons() {
     let db = paths.load().unwrap();
     let cfg = LlmConfig { base_url: format!("{llm_url}/v1"), api_key: String::new(), model: "mock".into(), temperature: None };
     let state = AppState::new(paths, db, cfg);
-    let (rec, _) = server::import_into_store(&state, src).await.unwrap();
-    let chat = server::make_chat(&rec, "Jonas Weber", None, None, "").map_err(|_| ()).unwrap();
+    let (rec, _) = rooftop::import::jobs::run_copy(&state, src).await.unwrap();
+    let chat = rooftop::chat::Chat::with_persona(&rec.id, &rec.export, "Jonas Weber", None).unwrap();
     let template = chat.id.clone();
     state.paths.save_chat(&chat).unwrap();
     state.db.write().await.chats.insert(chat.id.clone(), chat);
@@ -173,9 +173,9 @@ async fn visitor_messages_relay_to_telegram_with_reply_and_ai_buttons() {
     let (st, _) = call(&app, "POST", &format!("/api/chats/{template}/shares"), Some(json!({"telegram_chat_id": GROUP}))).await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
 
-    tgbot::start(
+    telegram::start(
         &state,
-        BotConfig { token: "TEST:TOKEN".into(), api_base: tg_url, allowed_chats: vec![GROUP], source: tgbot::BotSource::Env },
+        BotConfig { token: "TEST:TOKEN".into(), api_base: tg_url, allowed_chats: vec![GROUP], source: telegram::BotSource::Env },
     )
     .unwrap();
     let mut groups = json!(null);

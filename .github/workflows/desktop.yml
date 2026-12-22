@@ -109,7 +109,7 @@ jobs:
         working-directory: desktop
         run: npm ci
 
-      # Tag vX.Y.Z -> app version X.Y.Z (overrides desktop/tauri.conf.json). Must be numeric
+      # Tag vX.Y.Z -> app version X.Y.Z (overrides desktop/Cargo.toml). Must be numeric
       # (no pre-release suffix) for the Windows MSI bundle. Manual runs keep the configured version.
       - name: Resolve app version
         id: ver

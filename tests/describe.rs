@@ -4,8 +4,8 @@
 use axum::extract::State;
 use axum::routing::post;
 use axum::{Json, Router};
-use rooftop::describe::{Selection, describe_library};
 use rooftop::llm::{LlmClient, LlmConfig};
+use rooftop::media::describe::{Selection, describe_library};
 use rooftop::model::{ChatExport, LibraryItem, MediaKind};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -57,7 +57,7 @@ async fn run(replies: Vec<Value>) -> (Vec<(String, String)>, Vec<String>, usize)
         ..Default::default()
     };
     let cfg = LlmConfig { base_url: base, api_key: String::new(), model: "audio-model".into(), temperature: None };
-    let (ok, failed) = describe_library(&LlmClient::new(), &cfg, dir.path(), &export, &Selection::default()).await;
+    let (ok, failed) = describe_library(&LlmClient::new(Default::default()), &cfg, dir.path(), &export, &Selection::default()).await;
     let calls = script.lock().unwrap().calls;
     (ok, failed, calls)
 }
@@ -95,7 +95,7 @@ async fn record(State(s): State<Arc<Mutex<Vec<Value>>>>, Json(body): Json<Value>
 /// frames taken in order (needs ffmpeg, skipped without it).
 #[tokio::test]
 async fn gif_mp4_is_described_from_frames() {
-    let Some(ffmpeg) = rooftop::frames::ffmpeg() else {
+    let Some(ffmpeg) = rooftop::media::frames::ffmpeg() else {
         eprintln!("ffmpeg missing, skipping");
         return;
     };
@@ -120,7 +120,7 @@ async fn gif_mp4_is_described_from_frames() {
         uses: vec![1],
         senders: Default::default(),
     };
-    assert!(rooftop::describe::can_describe(dir.path(), &item), "describable without a thumbnail");
+    assert!(rooftop::media::describe::can_describe(dir.path(), &item), "describable without a thumbnail");
     let export = ChatExport { title: "t".into(), library: vec![item], ..Default::default() };
 
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -129,7 +129,7 @@ async fn gif_mp4_is_described_from_frames() {
     let base = format!("http://{}/v1", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let cfg = LlmConfig { base_url: base, api_key: String::new(), model: "vision".into(), temperature: None };
-    let (ok, failed) = describe_library(&LlmClient::new(), &cfg, dir.path(), &export, &Selection::default()).await;
+    let (ok, failed) = describe_library(&LlmClient::new(Default::default()), &cfg, dir.path(), &export, &Selection::default()).await;
     assert!(failed.is_empty(), "{failed:?}");
     assert_eq!(ok, vec![("gif_1".to_string(), "a dancing color test pattern, upbeat".to_string())]);
 
@@ -139,7 +139,7 @@ async fn gif_mp4_is_described_from_frames() {
     let text = content[0]["text"].as_str().unwrap();
     assert!(text.contains("frames, in order") && text.contains("GIF"), "{text}");
     let frames: Vec<&str> = content[1..].iter().map(|p| p["image_url"]["url"].as_str().unwrap()).collect();
-    assert_eq!(frames.len(), rooftop::frames::FRAMES);
+    assert_eq!(frames.len(), rooftop::media::frames::FRAMES);
     assert!(frames.iter().all(|u| u.starts_with("data:image/jpeg;base64,/9j/")), "JPEG frames");
     assert!(frames.windows(2).all(|w| w[0] != w[1]), "different moments of the animation");
 }

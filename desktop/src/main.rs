@@ -10,7 +10,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use anyhow::{Context, Result};
-use rooftop::llm::LlmConfig;
+use rooftop::config::Config;
 use rooftop::server::{self, Desktop, Pick, ServerOptions};
 use rooftop::state::AppState;
 use rooftop::store::Paths;
@@ -23,8 +23,8 @@ fn start_server(data_dir: std::path::PathBuf) -> Result<SocketAddr> {
     std::fs::create_dir_all(&data_dir).with_context(|| format!("creating {}", data_dir.display()))?;
     let paths = Paths::new(data_dir.clone());
     let db = paths.load().with_context(|| format!("loading data dir {}", data_dir.display()))?;
-    rooftop::llm::ensure_crypto_provider();
-    let state = AppState::new(paths, db, LlmConfig::from_env());
+    rooftop::util::ensure_crypto_provider();
+    let state = AppState::new(paths, db, Config::from_env());
     let desktop = Desktop { pick: std::sync::Arc::new(|kind| Box::pin(pick(kind))) };
     let app = server::router(state.clone(), ServerOptions { password: None, desktop: Some(desktop), ..Default::default() });
     tauri::async_runtime::block_on(async move {
@@ -37,11 +37,8 @@ fn start_server(data_dir: std::path::PathBuf) -> Result<SocketAddr> {
         });
         // Share links on the Wi-Fi and at <name>.iroof.top (if turned on), and the Telegram bot.
         rooftop::sharing::init(&state, addr).await;
-        // Media sizes for exports imported before 0.5.3, so the chat doesn't jump.
-        tauri::async_runtime::spawn(rooftop::imgsize::backfill(state.clone()));
         tauri::async_runtime::spawn(async move {
-            let _g = state.control.lock().await;
-            if let Err(e) = rooftop::tgbot::apply(&state).await {
+            if let Err(e) = rooftop::telegram::apply(&state).await {
                 eprintln!("Telegram: {e:#}");
             }
         });

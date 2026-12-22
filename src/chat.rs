@@ -1,7 +1,9 @@
 //! A conversation continued on top of an imported export.
 
 use crate::model::{ChatExport, Message};
-use crate::style::infer_reactors;
+use crate::persona::style::infer_reactors;
+use crate::util::{now_string, record_id};
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -39,13 +41,66 @@ pub struct Chat {
     pub generated: std::collections::BTreeMap<String, crate::model::Media>,
 }
 
+impl Chat {
+    /// An empty conversation between `persona` and `user` that continues `export`.
+    pub fn new(export_id: &str, export: &ChatExport, persona: &str, user: &str) -> Self {
+        let now = now_string();
+        Self {
+            id: record_id(),
+            export_id: export_id.to_string(),
+            title: persona.to_string(),
+            persona: persona.to_string(),
+            user: user.to_string(),
+            notes: String::new(),
+            voice: String::new(),
+            created_at: now.clone(),
+            updated_at: now,
+            events: Vec::new(),
+            next_id: export.last_id() + 1,
+            memory: None,
+            last_usage: None,
+            guest: None,
+            generated: Default::default(),
+        }
+    }
+
+    /// The owner's chat with `persona`, a participant of the export. Without `user` the human
+    /// plays the other participant.
+    pub fn with_persona(export_id: &str, export: &ChatExport, persona: &str, user: Option<&str>) -> Result<Self> {
+        ensure!(export.participant(persona).is_some(), "`{persona}` is not a participant of this export");
+        let user = user
+            .filter(|u| !u.trim().is_empty())
+            .or_else(|| export.participants.iter().map(|p| p.name.as_str()).find(|n| *n != persona))
+            .unwrap_or("Me");
+        ensure!(user != persona, "persona and user must be different people");
+        Ok(Self::new(export_id, export, persona, user))
+    }
+
+    /// The live message `id`, or one of the export.
+    pub fn find_message<'a>(&'a self, export: &'a ChatExport, id: i64) -> Option<&'a Message> {
+        self.messages().rev().chain(&export.messages).find(|m| m.id == id)
+    }
+
+    /// Adds what just happened.
+    pub fn append(&mut self, events: &[Event]) {
+        self.events.extend_from_slice(events);
+        let last = events.iter().filter_map(Event::message).map(|m| m.id + 1).max();
+        self.next_id = self.next_id.max(last.unwrap_or(0));
+        self.updated_at = now_string();
+    }
+
+    /// The messages written in this chat (not those of the export).
+    pub fn messages(&self) -> impl DoubleEndedIterator<Item = &Message> {
+        self.events.iter().filter_map(Event::message)
+    }
+}
+
 /// Link between a visitor conversation and its share.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct GuestChat {
     pub share_id: String,
     /// The owner's name in the template chat: whom the export history and the notes are
-    /// about. Empty for conversations made before 0.5.6, where `Chat::user` is the owner.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    /// about ([`Chat::user`] is the visitor).
     pub host: String,
     /// Message id -> author session id (room mode: who wrote which message).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -94,6 +149,13 @@ pub enum Event {
 }
 
 impl Event {
+    pub fn message(&self) -> Option<&Message> {
+        match self {
+            Event::Message(m) => Some(m),
+            Event::Reaction { .. } => None,
+        }
+    }
+
     pub fn actor(&self) -> &str {
         match self {
             Event::Message(m) => &m.from,
@@ -148,15 +210,4 @@ pub fn timeline<'a>(export: &'a ChatExport, events: &'a [Event]) -> Vec<Item<'a>
         });
     }
     out
-}
-
-pub fn find_message<'a>(export: &'a ChatExport, events: &'a [Event], id: i64) -> Option<&'a Message> {
-    events
-        .iter()
-        .rev()
-        .find_map(|e| match e {
-            Event::Message(m) if m.id == id => Some(m),
-            _ => None,
-        })
-        .or_else(|| export.messages.iter().find(|m| m.id == id))
 }

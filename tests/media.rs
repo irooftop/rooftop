@@ -154,7 +154,7 @@ async fn voice_and_photo_habits_with_media_tools() {
     );
     let cfg = LlmConfig { base_url: base, api_key: String::new(), model: "mock".into(), temperature: None };
     let state = AppState::new(paths, db, cfg);
-    let (rec, _) = server::import_into_store(&state, export_dir).await.unwrap();
+    let (rec, _) = rooftop::import::jobs::run_copy(&state, export_dir).await.unwrap();
     assert!(rec.export.library.iter().all(|i| i.kind == MediaKind::Voice));
 
     // Transcribe the export (mock audio model) like "Describe with AI" does.
@@ -165,7 +165,7 @@ async fn voice_and_photo_habits_with_media_tools() {
     let rec = state.db.read().await.exports.get(&rec.id).cloned().unwrap();
     assert!(rec.export.library.iter().all(|i| i.description.as_deref() == Some("are you on your way?")));
 
-    let chat = server::make_chat(&rec, "Sam", Some("Kate"), None, "").map_err(|_| ()).unwrap();
+    let chat = rooftop::chat::Chat::with_persona(&rec.id, &rec.export, "Sam", Some("Kate")).unwrap();
     let chat_id = chat.id.clone();
     let mut chat = chat;
     chat.voice = "Puck".into();
@@ -198,7 +198,7 @@ async fn voice_and_photo_habits_with_media_tools() {
     assert_eq!(v["messages"][0]["media"]["status"], "0:01");
 
     // The persona answers with a voice message.
-    let out = rooftop::agent::respond(&state, &chat_id).await.unwrap();
+    let out = rooftop::persona::agent::respond(&state, &chat_id).await.unwrap();
     assert!(out.error.is_none(), "{:?}", out.error);
     let req = llm.lock().await.requests.last().cloned().unwrap();
     let tools: Vec<&str> = req["tools"].as_array().unwrap().iter().filter_map(|t| t["function"]["name"].as_str()).collect();
@@ -234,7 +234,7 @@ async fn voice_and_photo_habits_with_media_tools() {
     assert_eq!(first["arguments"]["text"], "yeah, on my way");
 
     // And with a photo.
-    let out = rooftop::agent::respond(&state, &chat_id).await.unwrap();
+    let out = rooftop::persona::agent::respond(&state, &chat_id).await.unwrap();
     assert!(out.error.is_none(), "{:?}", out.error);
     let rooftop::chat::Event::Message(photo) = &out.events[0] else { panic!("expected a message") };
     let pm = photo.media.clone().unwrap();
@@ -243,7 +243,7 @@ async fn voice_and_photo_habits_with_media_tools() {
     assert!(pm.file.unwrap().ends_with(".png"));
 
     // The next request replays both: the voice as send_voice, the photo with what it showed.
-    let _ = rooftop::agent::respond(&state, &chat_id).await.unwrap();
+    let _ = rooftop::persona::agent::respond(&state, &chat_id).await.unwrap();
     let req = llm.lock().await.requests.last().cloned().unwrap().to_string();
     assert!(req.contains(r#"{\"text\":\"yeah, on my way\"}"#), "{req}");
     assert!(req.contains("trailhead parking lot at dawn"));

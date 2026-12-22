@@ -1,24 +1,31 @@
 //! What happens in a chat: the user's messages, voice messages and reactions, the
 //! persona's turns (answer, rewrite) and the exact prompt it gets.
 
-use super::chats::{timeline_messages, view_messages};
+use super::chats::{timeline_messages, view_message, view_messages};
 use super::uploads::multipart_error;
 use super::{ApiError, ApiResult, S, bad};
-use crate::agent;
 use crate::chat::{Chat, Event};
-use crate::model::{ChatExport, MediaKind, Message};
-use crate::prompt::{self, PromptOptions};
-use crate::state::{AppState, now_string};
-use crate::tools;
-use anyhow::anyhow;
+use crate::media::{capture, describe};
+use crate::model::{ChatExport, Media, MediaKind, Message};
+use crate::persona::prompt::{self, PromptOptions};
+use crate::persona::{agent, tools};
+use crate::state::{AppState, Author};
+use crate::util::{now_string, random_id};
 use axum::Json;
 use axum::extract::{Multipart, Path, State};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
+use std::time::Duration;
+
+/// Longest message the owner can write.
+const MAX_CHARS: usize = 8000;
+/// Largest voice message the owner can record.
+const MAX_VOICE_BYTES: usize = 20 * 1024 * 1024;
+const TRANSCRIPTION_TIMEOUT: Duration = Duration::from_secs(90);
 
 #[derive(Deserialize)]
-pub(crate) struct PostMessage {
+pub(super) struct PostMessage {
     text: Option<String>,
     reply_to: Option<i64>,
     quote: Option<String>,
@@ -27,22 +34,18 @@ pub(crate) struct PostMessage {
 }
 
 pub(super) async fn post_message(State(st): S, Path(id): Path<String>, Json(req): Json<PostMessage>) -> ApiResult {
-    let msg = add_message(&st, &id, req, 8000, None).await?;
+    let msg = add_message(&st, &id, req, MAX_CHARS, None).await?;
     let (rec, chat) = st.snapshot(&id).await?;
-    let all = timeline_messages(&rec.export, &chat);
-    let mine: Vec<&Message> = all.iter().copied().filter(|m| m.id == msg).collect();
-    let view = view_messages(&rec.export, &chat, &mine);
-    Ok(Json(json!({"messages": view})))
+    Ok(Json(json!({"messages": view_message(&rec.export, &chat, msg)})))
 }
 
-/// Appends a message of the human side and returns its id. `author` is the
-/// visitor session id in share rooms.
-pub(crate) async fn add_message(
+/// Appends a message of the human side and returns its id. `author` is the visitor in share rooms.
+pub(super) async fn add_message(
     st: &Arc<AppState>,
     id: &str,
     req: PostMessage,
     max_chars: usize,
-    author: Option<(&str, &str)>,
+    author: Option<Author<'_>>,
 ) -> Result<i64, ApiError> {
     let (rec, chat) = st.snapshot(id).await?;
     let export = &rec.export;
@@ -52,17 +55,8 @@ pub(crate) async fn add_message(
     }
     let media = match (req.sticker_id.as_deref(), req.gif_id.as_deref()) {
         (Some(sid), _) | (None, Some(sid)) => {
-            let item = export
-                .library_item(sid)
-                .filter(|i| matches!(i.kind, MediaKind::Sticker | MediaKind::Gif))
-                .ok_or_else(|| bad("unknown sticker/GIF id"))?;
-            Some(crate::model::Media {
-                kind: Some(item.kind),
-                library_id: Some(item.id.clone()),
-                file: item.file.clone(),
-                thumb: item.thumb.clone(),
-                ..Default::default()
-            })
+            let item = export.library_item(sid).filter(|i| i.kind.is_pickable()).ok_or_else(|| bad("unknown sticker/GIF id"))?;
+            Some(item.to_media())
         }
         _ => None,
     };
@@ -70,46 +64,28 @@ pub(crate) async fn add_message(
         return Err(bad("empty message"));
     }
     let reply_to = match req.reply_to {
-        Some(r) if crate::chat::find_message(export, &chat.events, r).is_none() => return Err(bad("reply target not found")),
+        Some(r) if chat.find_message(export, r).is_none() => return Err(bad("reply target not found")),
         other => other,
     };
     let quote = req.quote.map(|q| q.trim().chars().take(1000).collect::<String>()).filter(|q| !q.is_empty() && reply_to.is_some());
-    let msg_id = st.alloc_ids(id, 1).await?;
-    // In a room each visitor writes under their own name (and session, for "mine").
-    let from = author.map_or_else(|| chat.user.clone(), |(_, name)| name.to_string());
-    let m = Message { id: msg_id, from, date: Some(now_string()), reply_to, quote, text, media, ..Default::default() };
-    let ev = Event::Message(m);
-    st.append_events(id, std::slice::from_ref(&ev)).await?;
-    if let Some(a) = author {
-        let mut db = st.db.write().await;
-        if let Some(c) = db.chats.get_mut(id)
-            && let Some(g) = c.guest.as_mut()
-        {
-            g.authors.insert(msg_id, a.0.to_string());
-            st.paths.save_chat(c)?;
-        }
-    }
-    Ok(msg_id)
+    Ok(st.add_message(id, author, Message { reply_to, quote, text, media, ..Default::default() }).await?)
 }
 
 pub(super) async fn post_voice(State(st): S, Path(id): Path<String>, mp: Multipart) -> ApiResult {
-    let msg = add_voice(&st, &id, mp, 20 * 1024 * 1024, None).await?;
+    let msg = add_voice(&st, &id, mp, MAX_VOICE_BYTES, None).await?;
     let (rec, chat) = st.snapshot(&id).await?;
-    let all = timeline_messages(&rec.export, &chat);
-    let mine: Vec<&Message> = all.iter().copied().filter(|m| m.id == msg).collect();
-    let view = view_messages(&rec.export, &chat, &mine);
-    Ok(Json(json!({"messages": view})))
+    Ok(Json(json!({"messages": view_message(&rec.export, &chat, msg)})))
 }
 
 /// Stores a voice message recorded in the UI (multipart: `file`, optional
 /// `duration` in seconds and `reply_to`), transcribes it with the media model
 /// so the persona knows what was said, and appends it as the user's message.
-pub(crate) async fn add_voice(
+pub(super) async fn add_voice(
     st: &Arc<AppState>,
     id: &str,
     mut mp: Multipart,
     max_bytes: usize,
-    author: Option<(&str, &str)>,
+    author: Option<Author<'_>>,
 ) -> Result<i64, ApiError> {
     let (rec, chat) = st.snapshot(id).await?;
     let (mut bytes, mut duration, mut reply_to) = (Vec::new(), None::<f64>, None::<i64>);
@@ -128,55 +104,40 @@ pub(crate) async fn add_voice(
             _ => {}
         }
     }
-    let ext = match crate::genmedia::sniff(&bytes) {
+    let ext = match capture::sniff(&bytes) {
         Some((MediaKind::Voice, ext)) => ext,
         _ => return Err(bad("not a supported audio recording (wav, ogg, mp3, m4a, webm)")),
     };
-    if reply_to.is_some_and(|r| crate::chat::find_message(&rec.export, &chat.events, r).is_none()) {
+    if reply_to.is_some_and(|r| chat.find_message(&rec.export, r).is_none()) {
         return Err(bad("reply target not found"));
     }
-    let rel = format!("generated/{id}/usr_{}.{ext}", crate::share::random_id(10));
+    let rel = format!("generated/{id}/usr_{}.{ext}", random_id(10));
     let path = st.paths.export_files(&rec.id).join(&rel);
     if let Some(dir) = path.parent() {
-        tokio::fs::create_dir_all(dir).await.map_err(anyhow::Error::from)?;
+        tokio::fs::create_dir_all(dir).await?;
     }
-    tokio::fs::write(&path, &bytes).await.map_err(anyhow::Error::from)?;
-    let status = crate::genmedia::wav_duration(&bytes)
-        .or_else(|| duration.filter(|d| d.is_finite() && *d >= 0.0).map(|d| crate::genmedia::fmt_duration(d.round() as u64)));
+    tokio::fs::write(&path, &bytes).await?;
+    let status = capture::wav_duration(&bytes)
+        .or_else(|| duration.filter(|d| d.is_finite() && *d >= 0.0).map(|d| capture::fmt_duration(d.round() as u64)));
     let cfg = st.media_llm_config().await;
-    let format = crate::genmedia::audio_format(ext).unwrap_or("wav");
-    let transcript =
-        match tokio::time::timeout(std::time::Duration::from_secs(90), crate::describe::transcribe(&st.llm, &cfg, &bytes, format)).await {
-            Ok(Ok(t)) => Some(t),
-            Ok(Err(e)) => {
-                tracing::warn!(chat = id, model = %cfg.model, "voice transcription failed (set a media model that accepts audio): {e:#}");
-                None
-            }
-            Err(_) => {
-                tracing::warn!(chat = id, "voice transcription timed out");
-                None
-            }
-        };
-    let media =
-        crate::model::Media { kind: Some(MediaKind::Voice), file: Some(rel), status, description: transcript, ..Default::default() };
-    let msg_id = st.alloc_ids(id, 1).await?;
-    let from = author.map_or_else(|| chat.user.clone(), |(_, name)| name.to_string());
-    let m = Message { id: msg_id, from, date: Some(now_string()), reply_to, media: Some(media), ..Default::default() };
-    st.append_events(id, &[Event::Message(m)]).await?;
-    if let Some(a) = author {
-        let mut db = st.db.write().await;
-        if let Some(c) = db.chats.get_mut(id)
-            && let Some(g) = c.guest.as_mut()
-        {
-            g.authors.insert(msg_id, a.0.to_string());
-            st.paths.save_chat(c)?;
+    let format = capture::audio_format(ext).unwrap_or("wav");
+    let transcript = match tokio::time::timeout(TRANSCRIPTION_TIMEOUT, describe::transcribe(&st.llm, &cfg, &bytes, format)).await {
+        Ok(Ok(t)) => Some(t),
+        Ok(Err(e)) => {
+            tracing::warn!(chat = id, model = %cfg.model, "voice transcription failed (set a media model that accepts audio): {e:#}");
+            None
         }
-    }
-    Ok(msg_id)
+        Err(_) => {
+            tracing::warn!(chat = id, "voice transcription timed out");
+            None
+        }
+    };
+    let media = Media { kind: Some(MediaKind::Voice), file: Some(rel), status, description: transcript, ..Default::default() };
+    Ok(st.add_message(id, author, Message { reply_to, media: Some(media), ..Default::default() }).await?)
 }
 
 #[derive(Deserialize)]
-pub(crate) struct PostReaction {
+pub(super) struct PostReaction {
     pub message_id: i64,
     pub emoji: String,
 }
@@ -187,9 +148,9 @@ pub(super) async fn post_reaction(State(st): S, Path(id): Path<String>, Json(req
 }
 
 /// `from`: who reacts, when not the chat's user (a visitor in a room).
-pub(crate) async fn add_reaction(st: &Arc<AppState>, id: &str, req: PostReaction, from: Option<&str>) -> Result<(), ApiError> {
+pub(super) async fn add_reaction(st: &Arc<AppState>, id: &str, req: PostReaction, from: Option<&str>) -> Result<(), ApiError> {
     let (rec, chat) = st.snapshot(id).await?;
-    if crate::chat::find_message(&rec.export, &chat.events, req.message_id).is_none() {
+    if chat.find_message(&rec.export, req.message_id).is_none() {
         return Err(bad("message not found"));
     }
     let emoji = req.emoji.trim().to_string();
@@ -207,21 +168,14 @@ async fn turn_response(st: &Arc<AppState>, id: &str, outcome: agent::TurnOutcome
 }
 
 /// Messages and ordered actions of a persona turn, rendered by `view`.
-pub(crate) async fn turn_view(
+pub(super) async fn turn_view(
     st: &Arc<AppState>,
     id: &str,
     outcome: agent::TurnOutcome,
     view: impl FnOnce(&ChatExport, &Chat, &[&Message]) -> Vec<Value>,
 ) -> ApiResult {
     let (rec, chat) = st.snapshot(id).await?;
-    let ids: Vec<i64> = outcome
-        .events
-        .iter()
-        .filter_map(|e| match e {
-            Event::Message(m) => Some(m.id),
-            _ => None,
-        })
-        .collect();
+    let ids: Vec<i64> = outcome.events.iter().filter_map(Event::message).map(|m| m.id).collect();
     let reacted: Vec<i64> = outcome
         .events
         .iter()
@@ -253,22 +207,9 @@ pub(super) async fn respond(State(st): S, Path(id): Path<String>) -> ApiResult {
 }
 
 pub(super) async fn regenerate(State(st): S, Path(id): Path<String>) -> ApiResult {
-    drop_last_persona_turn(&st, &id).await?;
+    st.drop_last_persona_turn(&id).await?;
     let outcome = agent::respond(&st, &id).await?;
     turn_response(&st, &id, outcome).await
-}
-
-pub(crate) async fn drop_last_persona_turn(st: &Arc<AppState>, id: &str) -> Result<(), ApiError> {
-    let lock = st.gen_lock(id);
-    let _g = lock.lock().await;
-    let mut db = st.db.write().await;
-    let chat = db.chats.get_mut(id).ok_or_else(|| anyhow!("chat not found"))?;
-    let persona = chat.persona.clone();
-    while chat.events.last().is_some_and(|e| e.actor() == persona) {
-        chat.events.pop();
-    }
-    st.paths.save_chat(chat)?;
-    Ok(())
 }
 
 pub(super) async fn get_prompt(State(st): S, Path(id): Path<String>) -> ApiResult {
