@@ -11,7 +11,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use sha2::{Digest, Sha256};
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
 /// Whether the request carries the password (HTTP Basic auth, any user name).
@@ -88,28 +88,102 @@ fn host_is_local_or_ip(host: &str) -> bool {
 #[derive(Clone, Debug)]
 pub(super) struct ClientIp(pub(super) String);
 
+/// The reverse proxies whose `X-Forwarded-For` is believed: comma-separated addresses or
+/// networks, such as `172.18.0.2, 10.0.0.0/8`. The default is none.
+#[derive(Clone, Debug, Default)]
+pub struct TrustedProxies {
+    any: bool,
+    networks: Vec<(IpAddr, u8)>,
+}
+
+impl TrustedProxies {
+    /// Every peer: for a router that only the relay client calls, which has no socket.
+    pub(crate) fn any() -> Self {
+        Self { any: true, networks: Vec::new() }
+    }
+
+    fn contains(&self, ip: IpAddr) -> bool {
+        let ip = ip.to_canonical();
+        self.any
+            || self.networks.iter().any(|(network, prefix)| match (network, ip) {
+                (IpAddr::V4(a), IpAddr::V4(b)) => (u32::from(*a) ^ u32::from(b)).leading_zeros() >= u32::from(*prefix),
+                (IpAddr::V6(a), IpAddr::V6(b)) => (u128::from(*a) ^ u128::from(b)).leading_zeros() >= u32::from(*prefix),
+                _ => false,
+            })
+    }
+}
+
+impl std::str::FromStr for TrustedProxies {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        let network = |item: &str| {
+            let (ip, prefix) = item.split_once('/').map_or((item, None), |(ip, prefix)| (ip, Some(prefix)));
+            let ip: IpAddr = ip.parse().ok()?;
+            let widest = if ip.is_ipv4() { 32 } else { 128 };
+            let prefix = prefix.map_or(Some(widest), |p| p.parse().ok()).filter(|p| *p <= widest)?;
+            Some((ip, prefix))
+        };
+        let items = text.split(',').map(str::trim).filter(|item| !item.is_empty());
+        let networks =
+            items.map(|item| network(item).ok_or_else(|| format!("`{item}` is not an address or a network"))).collect::<Result<_, _>>()?;
+        Ok(Self { any: false, networks })
+    }
+}
+
 /// Notes the client address on every request to `router`.
-pub(super) fn with_client_ip(router: Router<Arc<AppState>>, trust_proxy: bool) -> Router<Arc<AppState>> {
-    router.layer(middleware::from_fn(move |mut req: Request, next: Next| async move {
-        let ip = client_ip(&req, trust_proxy);
+pub(super) fn with_client_ip(router: Router<Arc<AppState>>, trusted: TrustedProxies) -> Router<Arc<AppState>> {
+    let trusted = Arc::new(trusted);
+    router.layer(middleware::from_fn(move |mut req: Request, next: Next| {
+        let ip = client_ip(&req, &trusted);
         req.extensions_mut().insert(ClientIp(ip));
-        next.run(req).await
+        async move { next.run(req).await }
     }))
 }
 
-pub(crate) fn client_ip(req: &Request, trust_proxy: bool) -> String {
-    if trust_proxy {
-        let h = req.headers();
-        let fwd = h
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.split(',').next())
-            .or_else(|| h.get("x-real-ip").and_then(|v| v.to_str().ok()))
-            .map(str::trim)
-            .filter(|v| !v.is_empty());
-        if let Some(ip) = fwd {
-            return ip.to_string();
+/// The nearest address that is not a trusted proxy, read from the socket outwards: a client
+/// can only add entries to the far end of `X-Forwarded-For`.
+pub(crate) fn client_ip(req: &Request, trusted: &TrustedProxies) -> String {
+    let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip().to_canonical());
+    if trusted.any || peer.is_some_and(|ip| trusted.contains(ip)) {
+        let headers = req.headers().get_all("x-forwarded-for");
+        let hops: Vec<&str> = headers.iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(',')).map(str::trim).collect();
+        for hop in hops.iter().rev() {
+            match hop.parse::<IpAddr>() {
+                Ok(ip) if !trusted.any && trusted.contains(ip) => {}
+                Ok(ip) => return ip.to_canonical().to_string(),
+                Err(_) => break,
+            }
         }
     }
-    req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip().to_string()).unwrap_or_else(|| "unknown".into())
+    peer.map_or_else(|| "unknown".into(), |ip| ip.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seen(peer: &str, forwarded: &str, trusted: &str) -> String {
+        let mut req = Request::builder().header("x-forwarded-for", forwarded).body(axum::body::Body::empty()).unwrap();
+        req.extensions_mut().insert(ConnectInfo(SocketAddr::new(peer.parse().unwrap(), 1)));
+        client_ip(&req, &trusted.parse().unwrap())
+    }
+
+    #[test]
+    fn only_trusted_proxies_name_the_client() {
+        assert_eq!(seen("10.0.0.2", "203.0.113.7", ""), "10.0.0.2");
+        assert_eq!(seen("10.0.0.2", "203.0.113.7", "10.0.0.2"), "203.0.113.7");
+        assert_eq!(seen("192.0.2.1", "203.0.113.7", "10.0.0.0/8"), "192.0.2.1");
+        // What the client wrote itself stays at the far end.
+        assert_eq!(seen("10.0.0.2", "1.1.1.1, 203.0.113.7, 10.0.0.9", "10.0.0.0/8"), "203.0.113.7");
+        assert_eq!(seen("10.0.0.2", "not an address", "10.0.0.0/8"), "10.0.0.2");
+        assert_eq!(seen("::ffff:10.0.0.2", "2001:db8::1", "10.0.0.0/8"), "2001:db8::1");
+    }
+
+    #[test]
+    fn bad_lists_are_refused() {
+        for text in ["proxy", "10.0.0.0/33", "10.0.0.0/x", "true"] {
+            assert!(text.parse::<TrustedProxies>().is_err(), "{text}");
+        }
+    }
 }

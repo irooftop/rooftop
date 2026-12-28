@@ -182,7 +182,7 @@ async fn apply_relay(st: &Arc<AppState>, s: &Sharing, on: bool) {
             relay.set_status(RelayStatus { state: RelayState::Connecting, error: None, url });
             let cancel = CancellationToken::new();
             relay.running = Some(cancel.clone());
-            let guest = crate::server::guest_router(st.clone(), true);
+            let guest = crate::server::guest_router(st.clone(), crate::server::TrustedProxies::any());
             tokio::spawn(client::run(ClientParams { base, secret, name, guest, status: relay.status.clone(), cancel }));
         }
         Err(e) => relay.set_status(RelayStatus { state: RelayState::Error, error: Some(e.to_string()), url: None }),
@@ -197,7 +197,7 @@ async fn start_lan(st: &Arc<AppState>, saved: u16) -> anyhow::Result<Lan> {
         match tokio::net::TcpListener::bind(("0.0.0.0", port)).await {
             Ok(listener) => {
                 let port = listener.local_addr()?.port();
-                let app = crate::server::guest_router(st.clone(), false);
+                let app = crate::server::guest_router(st.clone(), crate::server::TrustedProxies::default());
                 let task = tokio::spawn(async move {
                     if let Err(e) = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await {
                         tracing::warn!("local network listener: {e}");

@@ -25,6 +25,6 @@ ENV ROOFTOP_ADDR=0.0.0.0:8080 \
     RUST_LOG=info
 VOLUME ["/data"]
 EXPOSE 8080
-HEALTHCHECK --interval=30s --timeout=3s CMD wget -qO- http://127.0.0.1:8080/healthz >/dev/null || exit 1
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s CMD ["rooftop", "healthcheck"]
 ENTRYPOINT ["rooftop"]
 CMD ["serve"]

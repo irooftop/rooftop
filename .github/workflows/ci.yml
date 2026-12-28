@@ -21,6 +21,10 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
+      - name: The home pages match their sources
+        run: |
+          python3 scripts/landing-demo.py && python3 scripts/landing-i18n.py
+          test -z "$(git status --porcelain -- web/landing)"
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
       - name: Verify the crate packages cleanly

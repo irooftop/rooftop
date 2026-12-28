@@ -26,12 +26,12 @@ services:
     logging: *logging
 
   iroof:
-    image: ghcr.io/irooftop/rooftop:0.5
+    image: ghcr.io/irooftop/rooftop:0.7
     container_name: iroof
     restart: unless-stopped
     env_file: ./iroof.env
     environment:
-      ROOFTOP_TRUST_PROXY: "true"   # Caddy replaces X-Forwarded-For from clients, so PIN throttling sees real IPs
+      ROOFTOP_TRUSTED_PROXIES: 172.16.0.0/12   # the Compose network Caddy is on, so PIN throttling sees real IPs
     volumes:
       - iroof-data:/data
     read_only: true

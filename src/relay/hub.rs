@@ -55,8 +55,8 @@ pub struct HubConfig {
     /// Apex domain, e.g. `iroof.top`. Apps get `<name>.<domain>`.
     pub domain: String,
     pub data_dir: PathBuf,
-    /// Client IPs from `X-Forwarded-For` (behind a reverse proxy).
-    pub trust_proxy: bool,
+    /// Reverse proxies whose `X-Forwarded-For` names the client.
+    pub trusted_proxies: crate::server::TrustedProxies,
     pub max_accounts: usize,
     /// Shared Telegram bot for the apps (`ROOFTOP_RELAY_BOT_TOKEN`).
     pub bot: Option<SharedBotConfig>,
@@ -254,7 +254,7 @@ impl Hub {
     }
 
     fn client_ip(&self, req: &Request) -> String {
-        crate::server::access::client_ip(req, self.cfg.trust_proxy)
+        crate::server::access::client_ip(req, &self.cfg.trusted_proxies)
     }
 }
 
@@ -266,6 +266,10 @@ pub async fn middleware(State(hub): State<Arc<Hub>>, req: Request, next: Next) -
         Some(label) if !label.contains('.') && !label.is_empty() => proxy(&hub, label.to_string(), req).await,
         // The hub's API answers on the apex (or any other name of this server), never on app subdomains.
         _ if req.uri().path().starts_with("/relay/v1/") => api(hub, req).await,
+        Some("") | None if host == hub.cfg.domain => match crate::server::landing::answer(&req) {
+            Some(page) => page,
+            None => next.run(req).await,
+        },
         _ => next.run(req).await,
     }
 }

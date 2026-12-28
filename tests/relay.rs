@@ -97,8 +97,14 @@ async fn hub(bot: Option<SharedBotConfig>) -> (tempfile::TempDir, String) {
     let paths = Paths::new(tmp.path().to_path_buf());
     let db = paths.load().unwrap();
     let state = AppState::new(paths, db, LlmConfig::default());
-    let hub = Hub::new(HubConfig { domain: DOMAIN.into(), data_dir: tmp.path().to_path_buf(), trust_proxy: false, max_accounts: 100, bot })
-        .unwrap();
+    let hub = Hub::new(HubConfig {
+        domain: DOMAIN.into(),
+        data_dir: tmp.path().to_path_buf(),
+        trusted_proxies: Default::default(),
+        max_accounts: 100,
+        bot,
+    })
+    .unwrap();
     hub.start();
     let router = server::router(state, ServerOptions { password: Some("owner-pw".into()), relay_hub: Some(hub), ..Default::default() });
     (tmp, serve(router).await)
@@ -384,4 +390,30 @@ async fn shared_bot_links_a_group_to_one_app_only() {
     let r = http.post(format!("{hub_url}/relay/v1/tg/botWRONGSECRETWRONGSECRETWRONGSECRET1/getMe")).send().await.unwrap();
     assert_eq!(r.status(), 401);
     assert!(sent_to(&tg, GROUP).iter().all(|t| t != "phish"));
+}
+
+#[tokio::test]
+async fn the_hub_shows_its_home_page_and_keeps_the_owner_apart() {
+    let (_dir, url) = hub(None).await;
+    let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+    let get = |host: &str, path: &str, auth: bool| {
+        let r = client.get(format!("{url}{path}")).header("host", host);
+        if auth { r.basic_auth("", Some("owner-pw")) } else { r }.send()
+    };
+    for (path, language) in [("/", "en"), ("/de/", "de"), ("/zh-hans", "zh-Hans")] {
+        let r = get(DOMAIN, path, false).await.unwrap();
+        assert_eq!(r.status().as_u16(), 200, "{path}");
+        assert!(r.headers()["content-security-policy"].to_str().unwrap().starts_with("default-src 'none'"));
+        assert!(r.text().await.unwrap().contains(&format!("<html lang=\"{language}\"")), "{path}");
+    }
+    assert_eq!(get(DOMAIN, "/sitemap.xml", false).await.unwrap().status().as_u16(), 200);
+    assert_eq!(get(DOMAIN, "/xx/", false).await.unwrap().status().as_u16(), 404);
+    // The owner signs in at /owner; then `/` is the app.
+    let r = get(DOMAIN, "/owner", false).await.unwrap();
+    assert_eq!(r.status().as_u16(), 401);
+    assert!(r.headers().contains_key("www-authenticate"));
+    assert_eq!(get(DOMAIN, "/owner", true).await.unwrap().headers()["location"], "/");
+    assert!(get(DOMAIN, "/", true).await.unwrap().text().await.unwrap().contains("app.js"));
+    // Other names of the server have no home page.
+    assert_eq!(get("other.test", "/", false).await.unwrap().status().as_u16(), 401);
 }

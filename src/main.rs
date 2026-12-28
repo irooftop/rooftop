@@ -7,14 +7,15 @@ use rooftop::persona::prompt::{self, PromptOptions};
 use rooftop::persona::tools;
 use rooftop::relay::hub::{Hub, HubConfig};
 use rooftop::relay::shared_bot::SharedBotConfig;
-use rooftop::server::{self, ServerOptions};
+use rooftop::server::{self, ServerOptions, TrustedProxies};
 use rooftop::sharing;
 use rooftop::state::AppState;
 use rooftop::store::Paths;
 use rooftop::telegram::{self, BotConfig, BotSource};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 #[derive(Parser)]
 #[command(
@@ -46,9 +47,9 @@ struct ServeArgs {
     /// Maximum upload size in MiB for the owner (0: unlimited; exports are many GB).
     #[arg(long, env = "ROOFTOP_MAX_UPLOAD_MB", default_value_t = 0)]
     max_upload_mb: usize,
-    /// Trust `X-Forwarded-For` / `X-Real-IP` for the client IP (PIN throttling). Only behind a reverse proxy.
-    #[arg(long, env = "ROOFTOP_TRUST_PROXY", default_value_t = false, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true", value_parser = clap::builder::BoolishValueParser::new())]
-    trust_proxy: bool,
+    /// Reverse proxies whose `X-Forwarded-For` names the client (PIN throttling): comma-separated addresses or networks.
+    #[arg(long, env = "ROOFTOP_TRUSTED_PROXIES", default_value = "")]
+    trusted_proxies: TrustedProxies,
     /// Telegram bot token: share links can relay visitor messages to a Telegram
     /// group, where you answer yourself or let the AI answer.
     #[arg(long, env = "TELEGRAM_BOT_TOKEN", hide_env_values = true)]
@@ -81,6 +82,12 @@ struct ServeArgs {
 enum Command {
     /// Run the web server (default).
     Serve(ServeArgs),
+    /// Exit successfully when the server on this machine answers (for container health checks).
+    Healthcheck {
+        /// The server's listen address.
+        #[arg(long, env = "ROOFTOP_ADDR", default_value = "127.0.0.1:8080")]
+        addr: SocketAddr,
+    },
     /// Print the parsed, normalized export as JSON.
     Parse { dir: PathBuf },
     /// Print the OpenAI `messages` array (+ tools) for an export.
@@ -123,8 +130,18 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Some(Command::Serve(args)) => serve(args).await,
+        Some(Command::Healthcheck { addr }) => healthcheck(addr).await,
         None => serve(cli.serve).await,
     }
+}
+
+async fn healthcheck(mut addr: SocketAddr) -> Result<()> {
+    if addr.ip().is_unspecified() {
+        addr.set_ip(if addr.is_ipv4() { Ipv4Addr::LOCALHOST.into() } else { Ipv6Addr::LOCALHOST.into() });
+    }
+    let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(3)).build()?;
+    client.get(format!("http://{addr}/healthz")).send().await?.error_for_status()?;
+    Ok(())
 }
 
 /// An option's value, unless it is blank (an env var set to nothing).
@@ -167,7 +184,7 @@ async fn serve(args: ServeArgs) -> Result<()> {
         ServerOptions {
             password: args.password,
             max_upload_bytes: args.max_upload_mb.saturating_mul(1024 * 1024),
-            trust_proxy: args.trust_proxy,
+            trusted_proxies: args.trusted_proxies.clone(),
             relay_hub,
             desktop: None,
         },
@@ -202,7 +219,7 @@ fn start_hub(args: &ServeArgs, domain: &str, own_bot: Option<&str>) -> Result<Ar
     let hub = Hub::new(HubConfig {
         domain: domain.to_string(),
         data_dir: args.data.clone(),
-        trust_proxy: args.trust_proxy,
+        trusted_proxies: args.trusted_proxies.clone(),
         max_accounts: args.relay_max_accounts,
         bot: bot_token.map(|t| SharedBotConfig { token: t.to_string(), api_base: args.telegram_api.clone() }),
     })?;

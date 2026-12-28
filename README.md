@@ -107,7 +107,8 @@ All of it, plus Telegram and relay settings: [Configuration](https://irooftop.gi
 cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
 ```
 
-The documentation and the iroof.top splash page live in [irooftop/irooftop.github.io](https://github.com/irooftop/irooftop.github.io).
+The documentation lives in [irooftop/irooftop.github.io](https://github.com/irooftop/irooftop.github.io). The home page of a
+relay hub is `web/landing/`: edit `index.html` or `scripts/landing-i18n/*.json`, then run `python3 scripts/landing-i18n.py`.
 
 [Development and releasing →](https://irooftop.github.io/reference/development)
 

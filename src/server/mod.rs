@@ -9,6 +9,7 @@ mod chats;
 mod error;
 mod exports;
 mod guest;
+pub(crate) mod landing;
 mod media;
 mod messages;
 mod settings;
@@ -17,6 +18,7 @@ mod sharing;
 mod telegram;
 mod uploads;
 
+pub use access::TrustedProxies;
 pub use error::ApiError;
 
 use crate::state::AppState;
@@ -40,9 +42,8 @@ pub struct ServerOptions {
     /// Largest request body the owner routes accept; 0 means no limit (the default:
     /// exports are many GB, and the owner uploads from their own computer).
     pub max_upload_bytes: usize,
-    /// Take the client IP for PIN throttling from `X-Forwarded-For` / `X-Real-IP`
-    /// (only behind a reverse proxy that sets them).
-    pub trust_proxy: bool,
+    /// Reverse proxies whose `X-Forwarded-For` names the client (PIN throttling).
+    pub trusted_proxies: TrustedProxies,
     /// Relay hub ([`crate::relay::hub`]): serves `<name>.<domain>` for iRoof.top apps.
     pub relay_hub: Option<Arc<crate::relay::hub::Hub>>,
     /// The desktop app's native file access (`/api/local/*`); `None` on a server.
@@ -84,8 +85,8 @@ fn public_routes() -> Router<Arc<AppState>> {
 
 /// Only the visitor side (share links), for other devices on the local network
 /// and for the internet relay: the owner UI and API are not part of it.
-pub fn guest_router(state: Arc<AppState>, trust_proxy: bool) -> Router {
-    with_client_ip(public_routes(), trust_proxy)
+pub fn guest_router(state: Arc<AppState>, trusted_proxies: TrustedProxies) -> Router {
+    with_client_ip(public_routes(), trusted_proxies)
         .route("/", get(assets::guest_root))
         .route("/healthz", get(|| async { "ok" }))
         .fallback(|| async { (StatusCode::NOT_FOUND, "not found") })
@@ -135,7 +136,7 @@ pub fn router(state: Arc<AppState>, opts: ServerOptions) -> Router {
             async move { require_owner(password, req, next).await }
         }));
     // Public: static assets and share links (they have their own PIN check).
-    let app = with_client_ip(owner.merge(public_routes()), opts.trust_proxy)
+    let app = with_client_ip(owner.merge(public_routes()), opts.trusted_proxies)
         .route("/healthz", get(|| async { "ok" }))
         .layer(match opts.max_upload_bytes {
             0 => DefaultBodyLimit::disable(),
